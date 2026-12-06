@@ -1,0 +1,5 @@
+# Name,   Type, SubType, Offset,  Size, Flags
+# 16MB flash：单 app 出厂分区，容纳 esp-dl 双检测模型 + Bluedroid HID。
+nvs,      data, nvs,     , 0x6000,
+phy_init, data, phy,     , 0x1000,
+factory,  app,  factory, , 0x600000,

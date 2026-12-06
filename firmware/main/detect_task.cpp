@@ -1,0 +1,307 @@
+/**
+ * @file detect_task.cpp
+ * @brief 人脸/人体周期检测任务实现（esp-dl）。
+ *
+ * 帧来源：camera 模块提供的最近一帧 YUYV（与推流同一采集链路，只读副本，
+ * 不改动原采集/编码/推流）。模型在本任务内独占运行，不与采集/编码任务
+ * 并发调用同一模型实例。
+ */
+#include "detect_task.h"
+#include "config_store.h"
+#include "ble_hid_kbd.h"
+#include "camera.h"
+
+#include "human_face_detect.hpp"
+#include "pedestrian_detect.hpp"
+#include "dl_image_define.hpp"
+#include "dl_detect_define.hpp"
+
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
+#include <string.h>
+#include <list>
+#include <vector>
+
+static const char *TAG = "detect_task";
+
+static HumanFaceDetect  *s_face = nullptr;
+static PedestrianDetect *s_ped  = nullptr;
+static TaskHandle_t      s_task = nullptr;
+static SemaphoreHandle_t s_status_lock = nullptr;
+static detect_status_t   s_status = {};
+static uint8_t          *s_yuyv = nullptr;
+static size_t            s_yuyv_cap = 0;
+static volatile bool     s_run = false;
+static TickType_t        s_last_trigger_tick = 0;
+static bool              s_armed = true;        /* 是否允许再次触发（边沿触发锁存） */
+static int               s_absent_frames = 0;   /* 连续无目标的帧数，用于重新武装 */
+static int               s_hit_streak = 0;      /* 确认窗口内的命中次数，用于抗单帧误检 */
+static TickType_t        s_last_hit_tick = 0;   /* 最近一次"命中帧"的时刻 */
+
+/* 命中确认窗口：窗口内累计到 2 次命中即触发。
+ * 早期实现要求"连续两帧"，这在 period_ms=50 时等价于两帧只隔 50ms——
+ * 模型在边缘样本上分数会在 0.99/0.00 之间跳，连续两帧都过阈值反而很难，
+ * 于是出现"日志早显示达标、几千毫秒后才触发"。改成时间窗后与帧率无关。 */
+#define HIT_CONFIRM_WINDOW_MS 1500
+
+static void copy_box(int dst[4], const std::vector<int> &src)
+{
+    for (int i = 0; i < 4; ++i) dst[i] = (src.size() == 4) ? src[i] : 0;
+}
+
+static uint32_t uptime_s(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000000);
+}
+
+static void detect_loop(void *arg)
+{
+    app_config_t cfg;
+
+    while (s_run) {
+        config_store_get(&cfg);
+
+        if (!cfg.detect_enable) {
+            vTaskDelay(pdMS_TO_TICKS(cfg.period_ms));
+            continue;
+        }
+
+        camera_stats_t cs;
+        camera_get_stats(&cs);
+        size_t len = 0;
+        bool ok = camera_copy_raw(s_yuyv, s_yuyv_cap, &len);
+        if (!ok || len == 0 || cs.width <= 0 || cs.height <= 0) {
+            ESP_LOGD(TAG, "无可用帧");
+            vTaskDelay(pdMS_TO_TICKS(cfg.period_ms));
+            continue;
+        }
+
+        dl::image::img_t img = {};
+        img.data     = s_yuyv;
+        img.width    = (uint16_t)cs.width;
+        img.height   = (uint16_t)cs.height;
+        img.pix_type = dl::image::DL_IMAGE_PIX_TYPE_YUYV;
+
+        detect_status_t st = {};
+        float  best_face = 0.f, best_ped = 0.f;
+        int    face_box[4] = {}, ped_box[4] = {};
+
+        /* 人脸 */
+        int64_t t_face0 = esp_timer_get_time();
+        if (cfg.face_enable && s_face) {
+            s_face->set_score_thr(cfg.face_threshold, 0);
+            auto &res = s_face->run(img);
+            for (const auto &r : res) {
+                if (r.score < cfg.face_threshold) continue;
+                st.face_count++;
+                if (r.score > best_face) {
+                    best_face = r.score;
+                    copy_box(face_box, r.box);
+                }
+            }
+        }
+        const int64_t t_face_ms = (esp_timer_get_time() - t_face0) / 1000;
+
+        /* 人体（行人） */
+        int64_t t_ped0 = esp_timer_get_time();
+        if (cfg.person_enable && s_ped) {
+            s_ped->set_score_thr(cfg.person_threshold, 0);
+            auto &res = s_ped->run(img);
+            for (const auto &r : res) {
+                if (r.score < cfg.person_threshold) continue;
+                st.person_count++;
+                if (r.score > best_ped) {
+                    best_ped = r.score;
+                    copy_box(ped_box, r.box);
+                }
+            }
+        }
+        const int64_t t_ped_ms = (esp_timer_get_time() - t_ped0) / 1000;
+        ESP_LOGD(TAG, "推理耗时 人脸=%lldms 人体=%lldms 帧=%dx%d",
+                 (long long)t_face_ms, (long long)t_ped_ms, cs.width, cs.height);
+
+        /* 命中决策：同类内取最高分；人脸与人体并列时优先人脸 */
+        const char *kind = nullptr;
+        float  hit_score = 0.f;
+        float  hit_thr   = 0.f;
+        int    hit_box[4] = {};
+        if (best_face >= cfg.face_threshold && best_face >= best_ped) {
+            kind = "face"; hit_score = best_face;
+            hit_thr = cfg.face_threshold;
+            copy_box(hit_box, std::vector<int>(face_box, face_box + 4));
+        } else if (best_ped >= cfg.person_threshold) {
+            kind = "person"; hit_score = best_ped;
+            hit_thr = cfg.person_threshold;
+            copy_box(hit_box, std::vector<int>(ped_box, ped_box + 4));
+        }
+
+        bool fired = false;
+        /* 防误检 1：丢弃退化的"整幅框"。模型在杂乱/低照度场景（例如对着天花板）
+         * 会吐出覆盖几乎整个画面的框，真实行人不可能占满画面，直接判为无效。 */
+        if (kind != nullptr) {
+            const int bw = hit_box[2] - hit_box[0];
+            const int bh = hit_box[3] - hit_box[1];
+            const int fw = (int)cs.width, fh = (int)cs.height;
+            if (fw > 0 && fh > 0 && bw > 0 && bh > 0 &&
+                (int64_t)bw * bh * 100 >= (int64_t)fw * fh * 85) {
+                ESP_LOGD(TAG, "丢弃整幅命中框: %s %.2f 框[%d,%d,%d,%d]",
+                         kind, hit_score, hit_box[0], hit_box[1], hit_box[2], hit_box[3]);
+                kind = nullptr;
+            }
+        }
+
+        /* 防误检 2：时间窗内确认。窗口内有 2 次命中才算真目标；
+         * 中间偶发漏检不清零，避免"分数在 0.99/0.00 之间跳"时永远凑不齐连击 */
+        const TickType_t now_ticks = xTaskGetTickCount();
+        if (kind != nullptr) {
+            const uint32_t gap_ms = (now_ticks - s_last_hit_tick) * portTICK_PERIOD_MS;
+            if (s_hit_streak > 0 && gap_ms <= HIT_CONFIRM_WINDOW_MS) {
+                if (s_hit_streak < 255) s_hit_streak++;
+            } else {
+                s_hit_streak = 1;
+            }
+            s_last_hit_tick = now_ticks;
+        } else if (s_hit_streak > 0 &&
+                   (now_ticks - s_last_hit_tick) * portTICK_PERIOD_MS > HIT_CONFIRM_WINDOW_MS) {
+            s_hit_streak = 0;
+        }
+
+        if (kind != nullptr) {
+            /* 边沿触发：一次命中后必须先"目标离开画面"再重新武装，
+             * 否则人一直站在镜头前会按冷却周期反复发键（Win+D 会被来回切换） */
+            s_absent_frames = 0;
+            const TickType_t now = now_ticks;
+            uint32_t elapsed_ms = (now - s_last_trigger_tick) * portTICK_PERIOD_MS;
+            /* 确认次数可配（1~5）：1=单帧即触发（最灵敏，也最容易误触），默认 2 */
+            const int need = (cfg.confirm_count >= 1 && cfg.confirm_count <= 5) ? (int)cfg.confirm_count : 2;
+            if (cfg.ble_enable && s_armed && s_hit_streak >= need && elapsed_ms >= cfg.cooldown_ms) {
+                esp_err_t ret = ble_hid_kbd_send_preset(cfg.trigger);
+                if (ret == ESP_OK) {
+                    s_last_trigger_tick = now;
+                    s_armed = false;   /* 命中后解除武装，等目标离开再武装 */
+                    fired = true;
+                    /* 明确打印本次触发所依据的分数与阈值，便于核对"是否真的达标" */
+                    ESP_LOGI(TAG, "命中触发: %s 得分 %.3f ≥ 阈值 %.2f",
+                             kind, hit_score, hit_thr);
+                } else {
+                    ESP_LOGW(TAG, "按键发送失败: %s", esp_err_to_name(ret));
+                }
+            } else if (!fired) {
+                /* 命中但没发键：把原因写清楚，避免"日志达标却没动作"看不懂 */
+                const char *why = !cfg.ble_enable ? "蓝牙输出已关闭"
+                                : !s_armed        ? "已触发过，等目标离开"
+                                : s_hit_streak < need ? "确认中(窗口内命中次数不足)"
+                                : "冷却未结束";
+                ESP_LOGD(TAG, "命中 %s %.2f 未触发: %s (streak=%d, 距上次 %u ms)",
+                         kind, hit_score, why, s_hit_streak, (unsigned)elapsed_ms);
+            }
+        } else if (!s_armed) {
+            /* 目标离开：连续若干帧无目标即重新武装。
+             * 重新武装时清掉确认计数，否则"离开不到窗口时长又回来"会立刻再次触发 */
+            if (++s_absent_frames >= 3) {
+                s_armed = true;
+                s_absent_frames = 0;
+                s_hit_streak = 0;
+            }
+        }
+
+        st.last_face_score   = best_face;
+        st.last_person_score = best_ped;
+        st.ble_connected     = ble_hid_kbd_is_connected();
+        st.armed             = s_armed;
+        if (fired) {
+            st.last_hit       = true;
+            strncpy(st.last_hit_kind, kind, sizeof(st.last_hit_kind) - 1);
+            st.last_hit_kind[sizeof(st.last_hit_kind) - 1] = '\0';
+            st.last_hit_score = hit_score;
+            st.last_hit_thresh = hit_thr;
+            memcpy(st.last_hit_box, hit_box, sizeof(hit_box));
+            st.last_hit_ts    = uptime_s();
+        }
+
+        xSemaphoreTake(s_status_lock, portMAX_DELAY);
+        s_status = st;
+        xSemaphoreGive(s_status_lock);
+
+        vTaskDelay(pdMS_TO_TICKS(cfg.period_ms));
+    }
+
+    s_task = nullptr;
+    vTaskDelete(nullptr);
+}
+
+void detect_task_start(void)
+{
+    if (s_task) return;
+
+    if (!s_status_lock) s_status_lock = xSemaphoreCreateMutex();
+
+    if (!s_yuyv) {
+        camera_stats_t cs;
+        camera_get_stats(&cs);
+        int w = cs.width > 0 ? cs.width : 320;
+        int h = cs.height > 0 ? cs.height : 240;
+        s_yuyv_cap = (size_t)w * (size_t)h * 2;
+        s_yuyv = (uint8_t *)heap_caps_malloc(s_yuyv_cap, MALLOC_CAP_SPIRAM);
+        if (!s_yuyv) {
+            ESP_LOGE(TAG, "PSRAM 分配帧缓冲失败 (%u 字节)", (unsigned)s_yuyv_cap);
+            return;
+        }
+        ESP_LOGI(TAG, "检测帧缓冲: %dx%d YUYV, %u 字节", w, h, (unsigned)s_yuyv_cap);
+    }
+
+    if (!s_face) s_face = new HumanFaceDetect();
+    if (!s_ped)  s_ped  = new PedestrianDetect();
+
+    const size_t internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const size_t internal_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    ESP_LOGI(TAG, "内部堆 free=%u 最大块=%u", (unsigned)internal_free, (unsigned)internal_largest);
+
+    s_run = true;
+    /* 检测推理放 CPU0：core1 被 JPEG 编码任务(prio5)持续占用，同核会被反复抢占，
+     * 推理耗时被放大数倍；core0 上 Wi-Fi/HTTP 多为空闲等待，推理可独占调度。 */
+    BaseType_t ok = xTaskCreatePinnedToCore(detect_loop, "detect_task", 24 * 1024,
+                                            nullptr, 4, &s_task, 0);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "检测任务创建失败");
+        s_run = false;
+        s_task = nullptr;
+        return;
+    }
+    ESP_LOGI(TAG, "检测任务启动，free heap=%u PSRAM=%u",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
+void detect_task_stop(void)
+{
+    s_run = false;
+    if (s_task) vTaskDelay(pdMS_TO_TICKS(100));
+    if (s_face) { delete s_face; s_face = nullptr; }
+    if (s_ped)  { delete s_ped;  s_ped  = nullptr; }
+}
+
+void detect_get_status(detect_status_t *out)
+{
+    if (!out) return;
+    xSemaphoreTake(s_status_lock, portMAX_DELAY);
+    *out = s_status;
+    xSemaphoreGive(s_status_lock);
+}
+
+void detect_trigger_test(void)
+{
+    app_config_t cfg;
+    config_store_get(&cfg);
+    if (!cfg.ble_enable) {
+        ESP_LOGW(TAG, "蓝牙已关闭，测试触发未执行");
+        return;
+    }
+    ble_hid_kbd_send_preset(cfg.trigger);
+}

@@ -1,0 +1,106 @@
+menu "SerialLink Camera Demo"
+
+    menu "Wi-Fi (STA 连接路由器, 失败回落 AP)"
+
+        config CAM_STA_SSID
+            string "路由器 SSID (留空则直接开 AP)"
+            default ""
+            help
+                板子上电后以 STA 方式连接这个路由器, 电脑/手机在同一个局域网里
+                用板子拿到的 IP (串口日志会打印) 或 http://esp32cam.local/ 访问。
+
+        config CAM_STA_PASSWORD
+            string "路由器密码"
+            default ""
+
+        config CAM_WIFI_SSID
+            string "回落到 AP 模式时的热点名称"
+            default "SerialLink-CAM"
+            help
+                连不上路由器时, 板子会自己开这个热点 (192.168.4.1), 保证还能访问。
+
+        config CAM_WIFI_PASSWORD
+            string "AP Password (至少 8 位; 留空则为开放网络)"
+            default "12345678"
+
+        config CAM_WIFI_CHANNEL
+            int "AP Channel"
+            range 1 13
+            default 6
+
+        config CAM_WIFI_MAX_CONN
+            int "AP 最大连接数"
+            range 1 4
+            default 2
+
+    endmenu
+
+    choice CAM_RES
+        prompt "采集分辨率 (OV2640 YUV422 采集 + 片上 JPEG 编码)"
+        default CAM_RES_VGA
+
+        config CAM_RES_QVGA
+            bool "320x240 (编码最快, 可到 25fps)"
+        config CAM_RES_VGA
+            bool "640x480 (画面更大, 传感器这档只有 6fps)"
+    endchoice
+
+    config CAM_JPEG_QUALITY
+        int "JPEG 编码质量 (1-100)"
+        range 1 100
+        default 60
+        help
+            越大越清晰、帧越大。VGA 640x480 在质量 60 时单帧约 20~45KB。
+
+    config CAM_JPEG_SUB_422
+        bool "JPEG 使用 4:2:2 色度采样 (不建议)"
+        default n
+        help
+            esp_new_jpeg 0.6.1 在 ESP32-S3 上走 4:2:2 时会把亮度行数据弄乱,
+            实测画面出现密集横向条纹。默认关闭即使用 4:2:0 (色度水平垂直都减半,
+            条纹消失, 编码也更快)。仅在确需 4:2:2 且已验证无条纹时打开。
+
+    config CAM_XCLK_MHZ
+        int "摄像头 XCLK 频率 (MHz)"
+        range 8 24
+        default 20
+        help
+            OV2640 的像素时钟由 XCLK 分频得到, 降频能显著改善 DVP 排线的信号
+            裕量和 PSRAM 写入压力, 但帧率会同比下降。默认 20MHz。
+
+    config CAM_YUV_BYTE_SWAP
+        bool "交换 YUV422 字节对 (一般不需要)"
+        default n
+        help
+            只有在画面出现大面积彩色错位(紫色/绿色)时才需要打开: 把 OV2640 的
+            UYVY 顺序换成编码器要的 YCbYCr。本板实测是标准 YUYV, 保持关闭。
+
+    config CAM_FLIP_180
+        bool "画面 180 度翻转 (VFLIP + HMIRROR)"
+        default y
+        help
+            摄像头模组在本板上是倒装的, 打开后画面方向才正常。
+
+    config CAM_STREAM_FPS
+        int "MJPEG 推流上限帧率"
+        range 1 50
+        default 10
+        help
+            网络推流时主动限速, 避免 Wi-Fi 带宽打满影响其它请求。
+
+    config CAM_SELFTEST_FRAMES
+        int "上电自检抓帧数"
+        range 0 20
+        default 5
+        help
+            开机抓取若干帧并校验 JPEG 头尾, 用于确认摄像头链路正常。
+
+    config CAM_DEBUG_FRAMES
+        int "调试: 打印前 N 帧的详细信息"
+        range 0 100
+        default 0
+        help
+            打开后对前 N 帧打印长度/间隔/帧头帧尾字节, 用于排查 DVP 时序问题。
+            正常使用请保持 0。
+
+endmenu

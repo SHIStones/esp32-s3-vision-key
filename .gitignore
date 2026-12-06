@@ -1,0 +1,28 @@
+# ---- ESP-IDF 构建产物（由 idf.py reconfigure 重新生成）----
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+
+# ---- Qt / qmake 构建产物 ----
+vision-configurator/build/
+vision-configurator/debug/
+vision-configurator/release/
+vision-configurator/*.qmake.stash
+vision-configurator/Makefile
+vision-configurator/Makefile.Debug
+vision-configurator/Makefile.Release
+
+# ---- 分发包（由打包脚本生成，不入库）----
+dist/
+
+# ---- 本地固件备份与调试日志/截图 ----
+backup/*.bin
+logs/
+
+# ---- IDE / 系统杂项 ----
+.idea/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+*.log

@@ -1,0 +1,833 @@
+#include "MainWindow.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QLineEdit>
+#include <QScrollArea>
+#include <QSerialPortInfo>
+#include <QTextCursor>
+#include <QTextStream>
+#include <QVBoxLayout>
+
+MainWindow::MainWindow(QWidget *parent) : QWidget(parent) {
+    qRegisterMetaType<SerialSettings>("SerialSettings");
+
+    m_worker = new SerialWorker();
+    m_worker->moveToThread(&m_thread);
+
+    connect(&m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(m_worker, &SerialWorker::opened, this, &MainWindow::onWorkerOpened);
+    connect(m_worker, &SerialWorker::closed, this, &MainWindow::onWorkerClosed);
+    connect(m_worker, &SerialWorker::failed, this, &MainWindow::onWorkerFailed);
+    connect(m_worker, &SerialWorker::lineReady, this, &MainWindow::onLineReady);
+
+    buildUi();
+    refreshPorts();
+
+    // 恢复上次串口选择。
+    const QString lastPort = m_settings.lastPort();
+    const int lastBaud = m_settings.lastBaud();
+    int portIdx = m_portCombo->findData(lastPort);
+    if (portIdx >= 0) {
+        m_portCombo->setCurrentIndex(portIdx);
+    } else if (m_portCombo->count() > 0) {
+        /* 上次的端口已不存在（换口/换线），退回第一个可用端口，避免连到不存在的 COM 号 */
+        m_portCombo->setCurrentIndex(0);
+    } else {
+        m_portCombo->setCurrentText(lastPort);
+    }
+    int baudIdx = m_baudCombo->findText(QString::number(lastBaud));
+    if (baudIdx >= 0) m_baudCombo->setCurrentIndex(baudIdx);
+
+    m_thread.start();
+}
+
+MainWindow::~MainWindow() {
+    m_thread.quit();
+    m_thread.wait();
+}
+
+/* ----------------------------- 界面搭建 ----------------------------- */
+
+void MainWindow::buildUi() {
+    /* 左右分栏：左侧参数（可滚动），右侧日志。窗口再宽日志也不会被压窄。 */
+    auto *root = new QHBoxLayout(this);
+    root->setContentsMargins(12, 12, 12, 12);
+    root->setSpacing(12);
+
+    auto *paramCard = new QWidget();
+    paramCard->setObjectName(QStringLiteral("paramCard"));
+    auto *paramLayout = new QVBoxLayout(paramCard);
+    paramLayout->setContentsMargins(0, 0, 0, 0);
+    paramLayout->setSpacing(10);
+    paramLayout->addWidget(buildConnectionRow());
+    paramLayout->addWidget(buildConfigGroup());
+    paramLayout->addWidget(buildApGroup());
+    paramLayout->addWidget(buildButtonRow());
+    paramLayout->addWidget(buildStatusGroup());
+    paramLayout->addStretch(1);
+
+    /* 参数区放进滚动容器：任何 DPI / 窗口高度下都不会把输入框压成细线 */
+    auto *scroll = new QScrollArea();
+    scroll->setObjectName(QStringLiteral("paramScroll"));
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setWidget(paramCard);
+    scroll->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+    scroll->setMinimumWidth(760);
+
+    auto *logGroup = buildLogGroup();
+    logGroup->setMinimumWidth(430);
+
+    root->addWidget(scroll, 0);
+    root->addWidget(logGroup, 1);
+
+    setWindowTitle(QStringLiteral("ESP32-S3 视觉触发配置工具"));
+    /* 高 DPI 下按逻辑像素布局：给足最小尺寸，避免控件被裁切 */
+    setMinimumSize(1290, 720);
+    resize(1330, 760);
+}
+
+QWidget *MainWindow::buildLogGroup() {
+    auto *box = new QGroupBox(QStringLiteral("日志"));
+    box->setObjectName(QStringLiteral("logGroup"));
+    auto *column = new QVBoxLayout(box);
+    column->setContentsMargins(10, 10, 10, 10);
+    column->setSpacing(8);
+
+    /* 顶部工具条：模式 + 清空 / 保存 */
+    auto *bar = new QHBoxLayout();
+    bar->setSpacing(8);
+
+    bar->addWidget(new QLabel(QStringLiteral("模式")));
+    m_modeCombo = new QComboBox();
+    m_modeCombo->addItem(QStringLiteral("日志"), QStringLiteral("log"));
+    m_modeCombo->addItem(QStringLiteral("全部"), QStringLiteral("all"));
+    m_modeCombo->setMinimumWidth(96);
+    bar->addWidget(m_modeCombo);
+
+    bar->addStretch(1);
+
+    m_pauseLogBtn = new QPushButton(QStringLiteral("暂停"));
+    m_pauseLogBtn->setObjectName(QStringLiteral("pauseLogButton"));
+    m_pauseLogBtn->setCheckable(true);
+    bar->addWidget(m_pauseLogBtn);
+
+    m_clearLogBtn = new QPushButton(QStringLiteral("清空"));
+    m_saveLogBtn  = new QPushButton(QStringLiteral("保存"));
+    bar->addWidget(m_clearLogBtn);
+    bar->addWidget(m_saveLogBtn);
+
+    column->addLayout(bar);
+
+    /* 日志正文：保持深色底，独立圆角面板 */
+    m_logEdit = new QPlainTextEdit();
+    m_logEdit->setObjectName(QStringLiteral("logTextEdit"));
+    m_logEdit->setReadOnly(true);
+    m_logEdit->setMinimumHeight(150);
+    column->addWidget(m_logEdit, 1);
+
+    connect(m_pauseLogBtn, &QPushButton::toggled, this, [this](bool paused) {
+        m_pauseLogBtn->setText(paused ? QStringLiteral("继续")
+                                      : QStringLiteral("暂停"));
+        if (paused) {
+            /* 先把"已暂停"这条写进去，再真正停写 */
+            logMessage(QStringLiteral("系统"), QStringLiteral("日志已暂停（数据仍在后台接收）"),
+                       QStringLiteral("#F59E0B"));
+            m_pausedLines = 0;
+            m_logPaused = true;
+        } else {
+            const int skipped = m_pausedLines;
+            m_pausedLines = 0;
+            m_logPaused = false;
+            logMessage(QStringLiteral("系统"),
+                       QStringLiteral("日志已恢复%1")
+                           .arg(skipped > 0 ? QStringLiteral("，暂停期间省略 %1 行").arg(skipped)
+                                            : QString()),
+                       QStringLiteral("#38BDF8"));
+        }
+    });
+
+    connect(m_clearLogBtn, &QPushButton::clicked, this, [this] {
+        m_logEdit->clear();
+        m_pausedLines = 0;
+    });
+
+    connect(m_saveLogBtn, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getSaveFileName(
+            this, QStringLiteral("保存日志"),
+            QDir::homePath() + QStringLiteral("/esp32-s3-log.txt"),
+            QStringLiteral("文本文件 (*.txt);;所有文件 (*)"));
+        if (path.isEmpty()) return;
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            logMessage(QStringLiteral("错误"),
+                       QStringLiteral("日志保存失败: %1").arg(file.errorString()),
+                       QStringLiteral("#F87171"));
+            return;
+        }
+        QTextStream out(&file);
+        out << m_logEdit->toPlainText();
+        file.close();
+        logMessage(QStringLiteral("系统"),
+                   QStringLiteral("日志已保存: %1").arg(path),
+                   QStringLiteral("#38BDF8"));
+    });
+
+    return box;
+}
+
+QWidget *MainWindow::buildConnectionRow() {
+    auto *box = new QGroupBox(QStringLiteral("串口连接"));
+    auto *row = new QHBoxLayout(box);
+
+    row->addWidget(new QLabel(QStringLiteral("串口:")));
+    m_portCombo = new QComboBox();
+    m_portCombo->setEditable(false);
+    m_portCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_portCombo->setMinimumContentsLength(14);
+    row->addWidget(m_portCombo, 2);
+
+    row->addWidget(new QLabel(QStringLiteral("波特率:")));
+    m_baudCombo = new QComboBox();
+    m_baudCombo->addItem(QStringLiteral("115200"), 115200);
+    m_baudCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_baudCombo->setMinimumContentsLength(7);
+    row->addWidget(m_baudCombo, 1);
+
+    m_refreshBtn = new QPushButton(QStringLiteral("刷新"));
+    connect(m_refreshBtn, &QPushButton::clicked, this, &MainWindow::refreshPorts);
+    row->addWidget(m_refreshBtn);
+
+    m_connectBtn = new QPushButton(QStringLiteral("连接"));
+    m_connectBtn->setObjectName(QStringLiteral("primaryButton"));
+    connect(m_connectBtn, &QPushButton::clicked, this, &MainWindow::onConnectClicked);
+    row->addWidget(m_connectBtn);
+
+    m_connBadge = new QLabel(QStringLiteral("未连接"));
+    m_connBadge->setObjectName(QStringLiteral("badgeLabel"));
+    setBadge(m_connBadge, false, QStringLiteral("未连接"));
+    row->addWidget(m_connBadge);
+
+    return box;
+}
+
+QWidget *MainWindow::buildConfigGroup() {
+    auto *box = new QGroupBox(QStringLiteral("检测与触发配置"));
+    auto *grid = new QGridLayout(box);
+    grid->setColumnStretch(1, 1);
+    grid->setColumnStretch(3, 1);
+
+    m_detectCheck  = new QCheckBox(QStringLiteral("启用检测"));
+    m_faceCheck    = new QCheckBox(QStringLiteral("人脸检测"));
+    m_personCheck  = new QCheckBox(QStringLiteral("人体检测"));
+    m_bleCheck     = new QCheckBox(QStringLiteral("蓝牙 HID 输出"));
+    grid->addWidget(m_detectCheck, 0, 0);
+    grid->addWidget(m_faceCheck, 0, 1);
+    grid->addWidget(m_personCheck, 0, 2);
+    grid->addWidget(m_bleCheck, 0, 3);
+
+    /* 人脸阈值 / 人体阈值分开设置：两个模型分布不同，同一阈值会一边误检一边漏检 */
+    grid->addWidget(new QLabel(QStringLiteral("人脸检测阈值:")), 1, 0);
+    m_faceThr = new QDoubleSpinBox();
+    m_faceThr->setRange(0.30, 0.95);
+    m_faceThr->setSingleStep(0.05);
+    m_faceThr->setDecimals(2);
+    m_faceThr->setValue(0.55);
+    grid->addWidget(m_faceThr, 1, 1);
+
+    grid->addWidget(new QLabel(QStringLiteral("人体检测阈值:")), 1, 2);
+    m_personThr = new QDoubleSpinBox();
+    m_personThr->setRange(0.30, 0.95);
+    m_personThr->setSingleStep(0.05);
+    m_personThr->setDecimals(2);
+    m_personThr->setValue(0.55);
+    grid->addWidget(m_personThr, 1, 3);
+
+    grid->addWidget(new QLabel(QStringLiteral("检测周期 (ms):")), 2, 0);
+    m_periodSpin = new QSpinBox();
+    m_periodSpin->setRange(50, 2000);
+    m_periodSpin->setSingleStep(50);
+    grid->addWidget(m_periodSpin, 2, 1);
+
+    grid->addWidget(new QLabel(QStringLiteral("触发冷却 (ms):")), 2, 2);
+    m_cooldownSpin = new QSpinBox();
+    m_cooldownSpin->setRange(500, 60000);
+    m_cooldownSpin->setSingleStep(500);
+    grid->addWidget(m_cooldownSpin, 2, 3);
+
+    grid->addWidget(new QLabel(QStringLiteral("日志打印频率 (ms):")), 3, 0);
+    m_logSpin = new QSpinBox();
+    m_logSpin->setRange(100, 1000);
+    m_logSpin->setSingleStep(100);
+    m_logSpin->setValue(500);
+    grid->addWidget(m_logSpin, 3, 1);
+
+    /* 命中确认次数：1.5s 窗口内累计到该次数才触发。1=最灵敏，2=默认，越大越稳 */
+    grid->addWidget(new QLabel(QStringLiteral("命中确认次数:")), 3, 2);
+    m_confirmSpin = new QSpinBox();
+    m_confirmSpin->setRange(1, 5);
+    m_confirmSpin->setSingleStep(1);
+    m_confirmSpin->setValue(2);
+    m_confirmSpin->setToolTip(QStringLiteral("1.5 秒内累计命中多少次才发按键；1=单帧即触发，越大越抗误检"));
+    grid->addWidget(m_confirmSpin, 3, 3);
+
+    grid->addWidget(new QLabel(QStringLiteral("命中动作:")), 4, 0);
+    m_triggerCombo = new QComboBox();
+    m_triggerCombo->addItem(QStringLiteral("Win+D 显示桌面"), QStringLiteral("win_d"));
+    m_triggerCombo->addItem(QStringLiteral("Alt+Tab 切换窗口"), QStringLiteral("alt_tab"));
+    m_triggerCombo->addItem(QStringLiteral("Win+L 锁定屏幕"), QStringLiteral("win_l"));
+    m_triggerCombo->addItem(QStringLiteral("自定义快捷键"), QStringLiteral("custom"));
+    m_triggerCombo->addItem(QStringLiteral("自定义文本（逐字符输出）"), QStringLiteral("text"));
+    grid->addWidget(m_triggerCombo, 4, 1, 1, 3);
+
+    /* 自定义动作：修饰键 + HID 键码，仅在选中"自定义快捷键"时可用 */
+    grid->addWidget(new QLabel(QStringLiteral("自定义快捷键:")), 5, 0);
+    m_customModCombo = new QComboBox();
+    m_customModCombo->addItem(QStringLiteral("无修饰"), 0x00);
+    m_customModCombo->addItem(QStringLiteral("Ctrl"), 0x01);
+    m_customModCombo->addItem(QStringLiteral("Shift"), 0x02);
+    m_customModCombo->addItem(QStringLiteral("Alt"), 0x04);
+    m_customModCombo->addItem(QStringLiteral("Win"), 0x08);
+    m_customModCombo->addItem(QStringLiteral("Ctrl+Shift"), 0x03);
+    m_customModCombo->addItem(QStringLiteral("Ctrl+Alt"), 0x05);
+    m_customModCombo->addItem(QStringLiteral("Win+Shift"), 0x0A);
+    m_customModCombo->setCurrentIndex(m_customModCombo->findData(0x08));
+    grid->addWidget(m_customModCombo, 5, 1);
+
+    m_customKeyCombo = new QComboBox();
+    addKeyOptions(m_customKeyCombo);
+    m_customKeyCombo->setCurrentIndex(m_customKeyCombo->findData(0x07)); // 默认 D
+    grid->addWidget(m_customKeyCombo, 5, 2);
+
+    auto *hint = new QLabel(QStringLiteral("（选“自定义快捷键”时生效）"));
+    hint->setObjectName(QStringLiteral("hintLabel"));
+    grid->addWidget(hint, 5, 3);
+
+    /* 自定义输出内容：命中后逐字符敲出，支持字母/数字/符号，不支持中文 */
+    grid->addWidget(new QLabel(QStringLiteral("自定义输出内容:")), 6, 0);
+    m_customTextEdit = new QLineEdit();
+    m_customTextEdit->setPlaceholderText(
+        QStringLiteral("例如 Hello World! 2026 —— 命中后逐字符键入（仅英文/数字/符号）"));
+    m_customTextEdit->setMaxLength(63);
+    grid->addWidget(m_customTextEdit, 6, 1, 1, 3);
+
+    auto syncCustomEnabled = [this] {
+        const QString t = m_triggerCombo->currentData().toString();
+        const bool custom = t == QLatin1String("custom");
+        const bool text = t == QLatin1String("text");
+        m_customModCombo->setEnabled(custom);
+        m_customKeyCombo->setEnabled(custom);
+        m_customTextEdit->setEnabled(text);
+    };
+    connect(m_triggerCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [syncCustomEnabled](int) { syncCustomEnabled(); });
+    syncCustomEnabled();
+
+    return box;
+}
+
+/* 回落 AP 模式的热点参数：改了要"应用配置"，AP 模式下立即重启热点 */
+QWidget *MainWindow::buildApGroup() {
+    auto *box = new QGroupBox(QStringLiteral("热点（AP 回落模式）"));
+    auto *grid = new QGridLayout(box);
+    grid->setColumnStretch(1, 1);
+    grid->setColumnStretch(3, 1);
+
+    grid->addWidget(new QLabel(QStringLiteral("热点名称:")), 0, 0);
+    m_apSsidEdit = new QLineEdit();
+    m_apSsidEdit->setPlaceholderText(QStringLiteral("SerialLink-CAM（1~32 字节）"));
+    m_apSsidEdit->setMaxLength(32);
+    grid->addWidget(m_apSsidEdit, 0, 1);
+
+    grid->addWidget(new QLabel(QStringLiteral("热点密码:")), 0, 2);
+    m_apPassEdit = new QLineEdit();
+    m_apPassEdit->setPlaceholderText(QStringLiteral("至少 8 位；留空=开放网络"));
+    m_apPassEdit->setMaxLength(63);
+    m_apPassEdit->setEchoMode(QLineEdit::Password);
+    m_apPassEdit->setToolTip(QStringLiteral("8~63 位；留空为开放网络。改完点“应用配置”，AP 模式下热点会立即重启"));
+    grid->addWidget(m_apPassEdit, 0, 3);
+
+    auto *hint = new QLabel(QStringLiteral("连不上路由器时板子才开热点（192.168.4.1）；STA 模式下修改会在下次回落时生效。"));
+    hint->setObjectName(QStringLiteral("hintLabel"));
+    grid->addWidget(hint, 1, 0, 1, 4);
+
+    return box;
+}
+
+/* 常用按键 → HID 键码（USB HID Usage ID, Keyboard/Keypad page 0x07） */
+void MainWindow::addKeyOptions(QComboBox *combo) {
+    struct { const char *name; int code; } keys[] = {
+        {"A", 0x04}, {"B", 0x05}, {"C", 0x06}, {"D", 0x07}, {"E", 0x08}, {"F", 0x09},
+        {"G", 0x0A}, {"H", 0x0B}, {"I", 0x0C}, {"J", 0x0D}, {"K", 0x0E}, {"L", 0x0F},
+        {"M", 0x10}, {"N", 0x11}, {"O", 0x12}, {"P", 0x13}, {"Q", 0x14}, {"R", 0x15},
+        {"S", 0x16}, {"T", 0x17}, {"U", 0x18}, {"V", 0x19}, {"W", 0x1A}, {"X", 0x1B},
+        {"Y", 0x1C}, {"Z", 0x1D},
+        {"1", 0x1E}, {"2", 0x1F}, {"3", 0x20}, {"4", 0x21}, {"5", 0x22},
+        {"6", 0x23}, {"7", 0x24}, {"8", 0x25}, {"9", 0x26}, {"0", 0x27},
+        {"Enter", 0x28}, {"Esc", 0x29}, {"Backspace", 0x2A}, {"Tab", 0x2B},
+        {"Space", 0x2C}, {"Delete", 0x4C}, {"Insert", 0x49},
+        {"Home", 0x4A}, {"End", 0x4D}, {"PgUp", 0x4B}, {"PgDn", 0x4E},
+        {"←", 0x50}, {"→", 0x4F}, {"↑", 0x52}, {"↓", 0x51},
+        {"F1", 0x3A}, {"F2", 0x3B}, {"F3", 0x3C}, {"F4", 0x3D}, {"F5", 0x3E}, {"F6", 0x3F},
+        {"F7", 0x40}, {"F8", 0x41}, {"F9", 0x42}, {"F10", 0x43}, {"F11", 0x44}, {"F12", 0x45},
+    };
+    for (const auto &k : keys) {
+        combo->addItem(QString::fromUtf8(k.name), k.code);
+    }
+}
+
+QWidget *MainWindow::buildButtonRow() {
+    auto *row = new QWidget();
+    auto *layout = new QHBoxLayout(row);
+    layout->setContentsMargins(0, 0, 0, 0);
+
+    m_getBtn = new QPushButton(QStringLiteral("读取配置"));
+    m_getBtn->setObjectName(QStringLiteral("accentButton"));
+    connect(m_getBtn, &QPushButton::clicked, this, &MainWindow::sendGet);
+
+    m_setBtn = new QPushButton(QStringLiteral("应用配置"));
+    m_setBtn->setObjectName(QStringLiteral("primaryButton"));
+    connect(m_setBtn, &QPushButton::clicked, this, &MainWindow::sendSet);
+
+    m_testBtn = new QPushButton(QStringLiteral("测试触发"));
+    m_testBtn->setObjectName(QStringLiteral("accentButton"));
+    connect(m_testBtn, &QPushButton::clicked, this, &MainWindow::sendTriggerTest);
+
+    m_resetBtn = new QPushButton(QStringLiteral("恢复出厂"));
+    m_resetBtn->setObjectName(QStringLiteral("dangerButton"));
+    connect(m_resetBtn, &QPushButton::clicked, this, &MainWindow::sendFactoryReset);
+
+    layout->addWidget(m_getBtn);
+    layout->addWidget(m_setBtn);
+    layout->addWidget(m_testBtn);
+    layout->addWidget(m_resetBtn);
+    layout->addStretch();
+    return row;
+}
+
+QWidget *MainWindow::buildStatusGroup() {
+    auto *box = new QGroupBox(QStringLiteral("设备状态"));
+    auto *grid = new QGridLayout(box);
+
+    m_bleConnBadge  = new QLabel(QStringLiteral("蓝牙 未连接"));
+    m_blePairBadge  = new QLabel(QStringLiteral("未绑定"));
+    m_faceCountBadge = new QLabel(QStringLiteral("人脸: 0"));
+    m_personCountBadge = new QLabel(QStringLiteral("人体: 0"));
+    m_faceScoreBadge = new QLabel(QStringLiteral("人脸分: -"));
+    m_personScoreBadge = new QLabel(QStringLiteral("人体分: -"));
+    m_heapBadge     = new QLabel(QStringLiteral("空闲堆: 0 KB"));
+    m_psramBadge    = new QLabel(QStringLiteral("空闲 PSRAM: 0 KB"));
+    m_uptimeBadge   = new QLabel(QStringLiteral("运行: 0 s"));
+
+    for (QLabel *b : {m_bleConnBadge, m_blePairBadge, m_faceCountBadge, m_personCountBadge,
+                      m_faceScoreBadge, m_personScoreBadge, m_heapBadge, m_psramBadge, m_uptimeBadge}) {
+        b->setObjectName(QStringLiteral("badgeLabel"));
+    }
+
+    grid->addWidget(m_bleConnBadge, 0, 0);
+    grid->addWidget(m_blePairBadge, 0, 1);
+    grid->addWidget(m_faceCountBadge, 0, 2);
+    grid->addWidget(m_personCountBadge, 0, 3);
+    grid->addWidget(m_faceScoreBadge, 1, 0);
+    grid->addWidget(m_personScoreBadge, 1, 1);
+    grid->addWidget(m_heapBadge, 1, 2);
+    grid->addWidget(m_psramBadge, 1, 3);
+    grid->addWidget(m_uptimeBadge, 2, 0);
+
+    return box;
+}
+
+/* ----------------------------- 连接控制 ----------------------------- */
+
+void MainWindow::refreshPorts() {
+    /* 记住用户当前选中的端口名 */
+    const QString current = currentPortName();
+    m_portCombo->clear();
+
+    /* 蓝牙虚拟串口（"蓝牙链接上的标准串行"）排到最后：
+     * 板子走 USB-Serial/JTAG，真实串口应优先出现在列表首位 */
+    QList<QSerialPortInfo> infos = QSerialPortInfo::availablePorts();
+    auto isVirtual = [](const QSerialPortInfo &i) {
+        const QString d = i.description().toLower();
+        return d.contains(QStringLiteral("蓝牙")) || d.contains(QStringLiteral("bluetooth"));
+    };
+    std::stable_sort(infos.begin(), infos.end(),
+                     [&](const QSerialPortInfo &a, const QSerialPortInfo &b) {
+                         return !isVirtual(a) && isVirtual(b);
+                     });
+
+    for (const QSerialPortInfo &info : infos) {
+        const QString label = info.description().isEmpty()
+            ? info.portName()
+            : QStringLiteral("%1 (%2)").arg(info.portName(), info.description());
+        m_portCombo->addItem(label, info.portName());
+    }
+    const int idx = m_portCombo->findData(current);
+    if (idx >= 0) m_portCombo->setCurrentIndex(idx);
+}
+
+/* 当前选中的端口名：下拉项优先用 data，手输文本退化为第一个空格前的部分。 */
+QString MainWindow::currentPortName() const {
+    const int idx = m_portCombo->currentIndex();
+    if (idx >= 0) {
+        const QString data = m_portCombo->itemData(idx).toString();
+        if (!data.isEmpty() && m_portCombo->itemText(idx) == m_portCombo->currentText()) return data;
+    }
+    const QString text = m_portCombo->currentText().trimmed();
+    const int sp = text.indexOf(QLatin1Char(' '));
+    return sp > 0 ? text.left(sp) : text;
+}
+
+void MainWindow::onConnectClicked() {
+    if (m_connected) {
+        QMetaObject::invokeMethod(m_worker, "close", Qt::QueuedConnection);
+        return;
+    }
+
+    SerialSettings settings;
+    settings.portName = currentPortName();
+    bool baudOk = false;
+    const int baud = m_baudCombo->currentData().toInt(&baudOk);
+    settings.baudRate = baudOk ? baud : 115200;
+    if (settings.portName.isEmpty()) {
+        logMessage("error", QStringLiteral("请选择有效的串口"), "#E11D48");
+        return;
+    }
+
+    m_settings.savePort(settings.portName);
+    m_settings.saveBaud(settings.baudRate);
+    logMessage("info", QStringLiteral("正在连接 %1 @ %2 …").arg(settings.portName).arg(settings.baudRate));
+    QMetaObject::invokeMethod(m_worker, "open", Qt::QueuedConnection,
+                              Q_ARG(SerialSettings, settings));
+}
+
+void MainWindow::onWorkerOpened() {
+    m_connected = true;
+    setConnectedUi(true);
+    logMessage("info", QStringLiteral("串口已打开，拉取设备配置…"), "#047857");
+    sendGet();
+}
+
+void MainWindow::onWorkerFailed(const QString &message) {
+    logMessage("error", message, "#E11D48");
+    setConnectedUi(false);
+    m_connected = false;
+}
+
+void MainWindow::onWorkerClosed() {
+    m_connected = false;
+    setConnectedUi(false);
+    logMessage("info", QStringLiteral("串口已关闭"), "#64748B");
+}
+
+void MainWindow::setConnectedUi(bool connected) {
+    m_connectBtn->setText(connected ? QStringLiteral("断开") : QStringLiteral("连接"));
+    setBadge(m_connBadge, connected, connected ? QStringLiteral("已连接") : QStringLiteral("未连接"));
+    m_portCombo->setEnabled(!connected);
+    m_baudCombo->setEnabled(!connected);
+    m_refreshBtn->setEnabled(!connected);
+    const bool enabled = connected;
+    m_getBtn->setEnabled(enabled);
+    m_setBtn->setEnabled(enabled);
+    m_testBtn->setEnabled(enabled);
+    m_resetBtn->setEnabled(enabled);
+}
+
+/* ----------------------------- 协议收发 ----------------------------- */
+
+void MainWindow::onLineReady(const QByteArray &line) {
+    QJsonParseError err;
+    const QJsonDocument doc = QJsonDocument::fromJson(line, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        logMessage("raw", QString::fromUtf8(line).trimmed(), "#64748B");
+        return;
+    }
+
+    const QJsonObject obj = doc.object();
+    if (obj.contains(QStringLiteral("cmd"))) {
+        handleReply(obj);
+    } else if (obj.contains(QStringLiteral("evt"))) {
+        const QString evt = obj.value(QStringLiteral("evt")).toString();
+        if (evt == QStringLiteral("status")) handleStatusEvent(obj);
+        else if (evt == QStringLiteral("hit")) handleHitEvent(obj);
+    }
+}
+
+void MainWindow::handleReply(const QJsonObject &obj) {
+    const QString cmd = obj.value(QStringLiteral("cmd")).toString();
+    const bool ok = obj.value(QStringLiteral("ok")).toBool();
+    const QString msg = obj.value(QStringLiteral("msg")).toString();
+
+    if (cmd == QStringLiteral("get")) {
+        if (obj.contains(QStringLiteral("config"))) fillConfig(obj.value(QStringLiteral("config")).toObject());
+        if (obj.contains(QStringLiteral("status"))) fillStatus(obj.value(QStringLiteral("status")).toObject());
+        logMessage("reply", QStringLiteral("get → %1 %2").arg(ok ? QStringLiteral("ok") : QStringLiteral("fail"), msg),
+                   ok ? QStringLiteral("#047857") : QStringLiteral("#E11D48"));
+    } else {
+        logMessage("reply", QStringLiteral("%1 → %2 %3").arg(cmd, ok ? QStringLiteral("ok") : QStringLiteral("fail"), msg),
+                   ok ? QStringLiteral("#047857") : QStringLiteral("#E11D48"));
+    }
+}
+
+void MainWindow::handleStatusEvent(const QJsonObject &obj) {
+    fillStatus(obj);
+
+    /* 状态心跳里带上识别分值与当前阈值，便于判断“没触发”到底是没检测到还是没过阈值 */
+    const double faceScore   = obj.value(QStringLiteral("last_face_score")).toDouble(0.0);
+    const double personScore = obj.value(QStringLiteral("last_person_score")).toDouble(0.0);
+    /* 阈值以设备回传的实时值为准（界面输入框可能还没应用），避免"日志显示未达标却已触发"；
+     * 新旧协议兼容：没有分阈值时退回总阈值 threshold */
+    const double legacyThr = obj.contains(QStringLiteral("threshold"))
+                                 ? obj.value(QStringLiteral("threshold")).toDouble(0.55)
+                                 : 0.55;
+    const double faceThr   = obj.contains(QStringLiteral("face_threshold"))
+                                 ? obj.value(QStringLiteral("face_threshold")).toDouble(legacyThr)
+                                 : legacyThr;
+    const double personThr = obj.contains(QStringLiteral("person_threshold"))
+                                 ? obj.value(QStringLiteral("person_threshold")).toDouble(legacyThr)
+                                 : legacyThr;
+    const bool   bleConn     = obj.value(QStringLiteral("ble_connected")).toBool(false);
+    const bool   facePass    = m_faceCheck->isChecked()   && faceScore   >= faceThr;
+    const bool   personPass  = m_personCheck->isChecked() && personScore >= personThr;
+    const bool   pass        = facePass || personPass;
+
+    /* 打印节奏完全由设备侧的"日志打印频率"决定：status 事件到了就打一条，
+     * 不再做二次节流，否则用户把频率调到 100ms 也看不到更密的日志 */
+    m_lastPass        = pass;
+    m_lastFaceScore   = faceScore;
+    m_lastPersonScore = personScore;
+
+    QStringList parts;
+    if (m_faceCheck->isChecked()) {
+        parts << QStringLiteral("人脸 %1 %2 (阈值 %3)")
+                     .arg(faceScore, 0, 'f', 3)
+                     .arg(faceScore >= faceThr ? QStringLiteral("达标") : QStringLiteral("未达标"))
+                     .arg(faceThr, 0, 'f', 2);
+    }
+    if (m_personCheck->isChecked()) {
+        parts << QStringLiteral("人体 %1 %2 (阈值 %3)")
+                     .arg(personScore, 0, 'f', 3)
+                     .arg(personScore >= personThr ? QStringLiteral("达标") : QStringLiteral("未达标"))
+                     .arg(personThr, 0, 'f', 2);
+    }
+    if (parts.isEmpty()) parts << QStringLiteral("检测未启用");
+    /* armed=false：上一轮已触发、还没等到目标离开，此时即使达标也不会再发键，
+     * 把它显示出来，避免"分数一直达标却没动作"的困惑；老固件没该字段时按 true 处理 */
+    const bool armed = obj.contains(QStringLiteral("armed")) ? obj.value(QStringLiteral("armed")).toBool(true) : true;
+    if (pass && !armed) parts << QStringLiteral("已触发·等目标离开");
+    parts << (bleConn ? QStringLiteral("蓝牙已连接") : QStringLiteral("蓝牙未连接"));
+
+    logMessage(QStringLiteral("状态"), parts.join(QStringLiteral(" | ")),
+               pass ? QStringLiteral("#047857") : QStringLiteral("#94A3B8"));
+}
+
+void MainWindow::handleHitEvent(const QJsonObject &obj) {
+    const QString kind = obj.value(QStringLiteral("kind")).toString();
+    const double score = obj.value(QStringLiteral("score")).toDouble();
+    const QString action = obj.value(QStringLiteral("action")).toString();
+    const QJsonArray box = obj.value(QStringLiteral("box")).toArray();
+    QStringList boxText;
+    for (const QJsonValue &v : box) boxText << QString::number(v.toInt());
+    const QJsonValue thrV = obj.value(QStringLiteral("threshold"));
+    const QString thrText = thrV.isUndefined()
+                                ? QString()
+                                : QStringLiteral(" 阈值 %1").arg(thrV.toDouble(), 0, 'f', 2);
+    logMessage(QStringLiteral("hit"),
+               QStringLiteral("命中 [%1] 得分 %2%3 框 [%4] 动作 %5")
+                   .arg(kind, QString::number(score, 'f', 2), thrText, boxText.join(", "), action),
+               QStringLiteral("#F59E0B"));
+}
+
+void MainWindow::fillConfig(const QJsonObject &c) {
+    m_detectCheck->setChecked(c.value(QStringLiteral("detect_enable")).toBool(true));
+    m_faceCheck->setChecked(c.value(QStringLiteral("face_enable")).toBool(true));
+    m_personCheck->setChecked(c.value(QStringLiteral("person_enable")).toBool(true));
+    m_bleCheck->setChecked(c.value(QStringLiteral("ble_enable")).toBool(true));
+    m_faceThr->setValue(c.value(QStringLiteral("face_threshold"))
+                            .toDouble(c.value(QStringLiteral("threshold")).toDouble(0.55)));
+    m_personThr->setValue(c.value(QStringLiteral("person_threshold"))
+                              .toDouble(c.value(QStringLiteral("threshold")).toDouble(0.55)));
+    m_periodSpin->setValue(c.value(QStringLiteral("period_ms")).toInt(500));
+    m_cooldownSpin->setValue(c.value(QStringLiteral("cooldown_ms")).toInt(3000));
+    if (m_logSpin) m_logSpin->setValue(c.value(QStringLiteral("log_ms")).toInt(500));
+    if (m_confirmSpin) m_confirmSpin->setValue(c.value(QStringLiteral("confirm_count")).toInt(2));
+    if (m_apSsidEdit && c.contains(QStringLiteral("ap_ssid")))
+        m_apSsidEdit->setText(c.value(QStringLiteral("ap_ssid")).toString());
+    if (m_apPassEdit && c.contains(QStringLiteral("ap_password")))
+        m_apPassEdit->setText(c.value(QStringLiteral("ap_password")).toString());
+
+    const QString trigger = c.value(QStringLiteral("trigger")).toString(QStringLiteral("win_d"));
+    const int idx = m_triggerCombo->findData(trigger);
+    m_triggerCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+
+    /* 自定义动作的修饰键与键码回填 */
+    if (c.contains(QStringLiteral("custom_mod")) && m_customModCombo) {
+        const int mi = m_customModCombo->findData(c.value(QStringLiteral("custom_mod")).toInt());
+        if (mi >= 0) m_customModCombo->setCurrentIndex(mi);
+    }
+    if (c.contains(QStringLiteral("custom_key")) && m_customKeyCombo) {
+        const int ki = m_customKeyCombo->findData(c.value(QStringLiteral("custom_key")).toInt());
+        if (ki >= 0) m_customKeyCombo->setCurrentIndex(ki);
+    }
+    if (c.contains(QStringLiteral("custom_text")) && m_customTextEdit) {
+        m_customTextEdit->setText(c.value(QStringLiteral("custom_text")).toString());
+    }
+
+    QString actionText = trigger;
+    if (trigger == QLatin1String("custom") && m_customModCombo && m_customKeyCombo) {
+        actionText = QStringLiteral("自定义 %1+%2")
+                         .arg(m_customModCombo->currentText(), m_customKeyCombo->currentText());
+    } else if (trigger == QLatin1String("text")) {
+        actionText = QStringLiteral("输出文本 \"%1\"")
+                         .arg(m_customTextEdit ? m_customTextEdit->text() : QString());
+    }
+
+    logMessage(QStringLiteral("配置"),
+               QStringLiteral("人脸阈值 %1 | 人体阈值 %2 | 周期 %3 ms | 冷却 %4 ms | 日志 %5 ms | 动作 %6 | 人脸 %7 人体 %8 蓝牙 %9")
+                   .arg(m_faceThr->value(), 0, 'f', 2)
+                   .arg(m_personThr->value(), 0, 'f', 2)
+                   .arg(m_periodSpin->value())
+                   .arg(m_cooldownSpin->value())
+                   .arg(m_logSpin ? m_logSpin->value() : 0)
+                   .arg(actionText)
+                   .arg(m_faceCheck->isChecked() ? QStringLiteral("开") : QStringLiteral("关"),
+                        m_personCheck->isChecked() ? QStringLiteral("开") : QStringLiteral("关"),
+                        m_bleCheck->isChecked() ? QStringLiteral("开") : QStringLiteral("关")),
+               QStringLiteral("#38BDF8"));
+}
+
+void MainWindow::fillStatus(const QJsonObject &st) {
+    const int faceCount = st.value(QStringLiteral("face_count")).toInt(0);
+    const int personCount = st.value(QStringLiteral("person_count")).toInt(0);
+    const double faceScore = st.value(QStringLiteral("last_face_score")).toDouble(0.0);
+    const double personScore = st.value(QStringLiteral("last_person_score")).toDouble(0.0);
+    const bool bleConnected = st.value(QStringLiteral("ble_connected")).toBool(false);
+    const bool blePaired = st.value(QStringLiteral("ble_paired")).toBool(false);
+    const qint64 freeHeap = st.value(QStringLiteral("free_heap")).toVariant().toLongLong();
+    const qint64 freePsram = st.value(QStringLiteral("free_psram")).toVariant().toLongLong();
+    const qint64 uptime = st.value(QStringLiteral("uptime_s")).toVariant().toLongLong();
+
+    setBadge(m_bleConnBadge, bleConnected, bleConnected ? QStringLiteral("蓝牙 已连接") : QStringLiteral("蓝牙 未连接"));
+    setBadge(m_blePairBadge, blePaired, blePaired ? QStringLiteral("已绑定") : QStringLiteral("未绑定"));
+    m_faceCountBadge->setText(QStringLiteral("人脸: %1").arg(faceCount));
+    m_personCountBadge->setText(QStringLiteral("人体: %1").arg(personCount));
+    m_faceScoreBadge->setText(faceScore > 0 ? QStringLiteral("人脸分: %1").arg(faceScore, 0, 'f', 2)
+                                            : QStringLiteral("人脸分: -"));
+    m_personScoreBadge->setText(personScore > 0 ? QStringLiteral("人体分: %1").arg(personScore, 0, 'f', 2)
+                                                : QStringLiteral("人体分: -"));
+    m_heapBadge->setText(QStringLiteral("空闲堆: %1 KB").arg(freeHeap / 1024));
+    m_psramBadge->setText(QStringLiteral("空闲 PSRAM: %1 KB").arg(freePsram / 1024));
+    m_uptimeBadge->setText(QStringLiteral("运行: %1 s").arg(uptime));
+}
+
+/* ----------------------------- 命令下发 ----------------------------- */
+
+VisionConfig MainWindow::collectConfig() const {
+    VisionConfig c;
+    c.detectEnable = m_detectCheck->isChecked();
+    c.faceEnable = m_faceCheck->isChecked();
+    c.personEnable = m_personCheck->isChecked();
+    c.bleEnable = m_bleCheck->isChecked();
+    c.faceThreshold = m_faceThr->value();
+    c.personThreshold = m_personThr->value();
+    c.periodMs = m_periodSpin->value();
+    c.cooldownMs = m_cooldownSpin->value();
+    c.trigger = m_triggerCombo->currentData().toString();
+    if (m_logSpin) c.logMs = m_logSpin->value();
+    if (m_confirmSpin) c.confirmCount = m_confirmSpin->value();
+    if (m_apSsidEdit) c.apSsid = m_apSsidEdit->text().trimmed();
+    if (m_apPassEdit) c.apPassword = m_apPassEdit->text();
+    if (m_customTextEdit) c.customText = m_customTextEdit->text();
+    if (m_customModCombo) c.customMod = m_customModCombo->currentData().toInt();
+    if (m_customKeyCombo) c.customKey = m_customKeyCombo->currentData().toInt();
+    return c;
+}
+
+void MainWindow::sendGet() {
+    if (!m_connected) return;
+    m_worker->sendLine(QStringLiteral("{\"cmd\":\"get\"}"));
+}
+
+void MainWindow::sendSet() {
+    if (!m_connected) return;
+    const VisionConfig c = collectConfig();
+    QJsonObject root;
+    root.insert(QStringLiteral("cmd"), QStringLiteral("set"));
+    root.insert(QStringLiteral("detect_enable"), c.detectEnable);
+    root.insert(QStringLiteral("face_enable"), c.faceEnable);
+    root.insert(QStringLiteral("person_enable"), c.personEnable);
+    root.insert(QStringLiteral("face_threshold"), c.faceThreshold);
+    root.insert(QStringLiteral("person_threshold"), c.personThreshold);
+    root.insert(QStringLiteral("period_ms"), c.periodMs);
+    root.insert(QStringLiteral("cooldown_ms"), c.cooldownMs);
+    root.insert(QStringLiteral("log_ms"), c.logMs);
+    root.insert(QStringLiteral("confirm_count"), c.confirmCount);
+    root.insert(QStringLiteral("ap_ssid"), c.apSsid);
+    root.insert(QStringLiteral("ap_password"), c.apPassword);
+    root.insert(QStringLiteral("ble_enable"), c.bleEnable);
+    root.insert(QStringLiteral("trigger"), c.trigger);
+    root.insert(QStringLiteral("custom_mod"), c.customMod);
+    root.insert(QStringLiteral("custom_key"), c.customKey);
+    root.insert(QStringLiteral("custom_text"), c.customText);
+    m_worker->sendLine(QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
+}
+
+void MainWindow::sendTriggerTest() {
+    if (!m_connected) return;
+    m_worker->sendLine(QStringLiteral("{\"cmd\":\"trigger_test\"}"));
+}
+
+void MainWindow::sendFactoryReset() {
+    if (!m_connected) return;
+    m_worker->sendLine(QStringLiteral("{\"cmd\":\"factory_reset\"}"));
+}
+
+/* ----------------------------- 辅助 ----------------------------- */
+
+void MainWindow::setBadge(QLabel *badge, bool on, const QString &text) {
+    badge->setText(text);
+    badge->setProperty("state", on ? QStringLiteral("on") : QStringLiteral("off"));
+    badge->style()->unpolish(badge);
+    badge->style()->polish(badge);
+}
+
+void MainWindow::logMessage(const QString &category, const QString &text, const QString &color) {
+    if (!m_logEdit) return;
+
+    /* 模式=日志：隐藏固件原始串口行；模式=全部：全部显示 */
+    const bool isRaw = category.compare(QStringLiteral("raw"), Qt::CaseInsensitive) == 0;
+    if (isRaw && m_modeCombo &&
+        m_modeCombo->currentData().toString() == QLatin1String("log")) {
+        return;
+    }
+
+    /* 暂停：数据照常解析（状态、命中判定都在跑），只是不再写入日志视图，
+     * 恢复时补一条"省略了多少行"，避免刷屏时丢信息 */
+    if (m_logPaused) {
+        m_pausedLines++;
+        return;
+    }
+
+    const QString ts = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss.zzz"));
+    m_logEdit->appendHtml(QStringLiteral("<span style='color:#64748B'>[%1]</span> "
+                                          "<span style='color:%2'>[%3]</span> "
+                                          "<span style='color:#E2E8F0'>%4</span>")
+                               .arg(ts, color, category, text.toHtmlEscaped()));
+    if (m_logEdit->blockCount() > 5000) {
+        QTextCursor cursor(m_logEdit->document());
+        cursor.movePosition(QTextCursor::Start);
+        cursor.select(QTextCursor::BlockUnderCursor);
+        cursor.removeSelectedText();
+        cursor.deleteChar();
+    }
+}

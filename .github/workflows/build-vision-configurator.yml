@@ -1,0 +1,85 @@
+name: Build VisionConfigurator
+
+# 上位机（Qt 5.15 / qmake / MSVC）Windows 绿色包构建。
+# 固件依赖 ESP-IDF v6.1 与真机硬件，不在云端 CI 内编译。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'vision-configurator/**'
+      - '.github/workflows/**'
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-vision-configurator:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Qt 5.15.2 (MSVC2019 x64)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '5.15.2'
+          arch: win64_msvc2019_64
+          cache: true
+
+      - name: Set up MSVC toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: qmake + nmake release
+        shell: cmd
+        working-directory: vision-configurator
+        run: |
+          qmake VisionConfigurator.pro
+          nmake release
+
+      - name: Assemble portable package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = ${{ github.workspace }}
+          $bin  = Join-Path $root 'vision-configurator\build\bin'
+          $stage = Join-Path $root 'dist\VisionConfigurator'
+          $zip   = Join-Path $root 'dist\VisionConfigurator-0.1.0-win-x64.zip'
+
+          # windeployqt 收集 Qt 运行时与插件
+          & (Join-Path $env:QT_ROOT 'bin\windeployqt.exe') --release --no-translations --no-system-d3d-compiler --no-opengl-sw (Join-Path $bin 'VisionConfigurator.exe')
+
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item (Join-Path $bin '*') $stage -Recurse -Force
+
+          # 补 VC++ 可合并运行库（VS2022 自带，ABI 兼容 Qt msvc2019）
+          $crtDir = (Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio' -Recurse -Directory -Filter 'Microsoft.VC14*.CRT' -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch 'onecore' } |
+              Select-Object -First 1).FullName
+          if ($crtDir) {
+              $crtDlls = 'msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll','msvcp140_codecvt_ids.dll','vcruntime140.dll','vcruntime140_1.dll','concrt140.dll'
+              foreach ($d in $crtDlls) {
+                  $src = Join-Path $crtDir $d
+                  if (Test-Path $src) { Copy-Item $src $stage -Force }
+              }
+          } else {
+              Write-Warning '未找到 VC CRT 合并库目录，artifact 可能缺运行库'
+          }
+
+          $readme = @"
+          VisionConfigurator 0.1.0 - ESP32-S3 视觉触发配置工具 (Windows x64 绿色版)
+          运行要求: Windows 10/11 64 位, 无需安装 Qt 或 VC++ Redist。
+          启动: 双击 VisionConfigurator.exe; 串口默认 COM3, 115200 8N1。
+          "@
+          Set-Content -Encoding UTF8 (Join-Path $stage '使用说明.txt') $readme
+
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          Write-Host "Package: $zip"
+
+      - name: Upload portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: VisionConfigurator-0.1.0-win-x64
+          path: dist/VisionConfigurator-0.1.0-win-x64.zip
+          retention-days: 14
