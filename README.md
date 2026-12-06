@@ -29,10 +29,8 @@ ESP32_Camera/
 │  ├─ mjpeg_client.py                收 MJPEG 流并统计帧率
 │  ├─ mock_stream_server.py          离线 mock 服务（不接板子也能验证工具）
 │  └─ selftest.py                    工具链自检（起 mock + 校验四个接口）
-├─ logs/                             调试期的串口/编译日志（留档）
-├─ snapshot_final.jpg                实拍样张（640×480，约 20KB）
-└─ backup/
-   └─ com3_flash_backup_16MB.bin     烧写前对整片 16MB flash 的原始备份
+├─ snapshot_final.jpg                实拍样张
+└─ （本地 `logs/` 调试日志、`backup/` flash 备份不入库，见 .gitignore）
 ```
 
 ## 一、硬件连接（来自原理图 P1 + BOM）
@@ -100,7 +98,7 @@ OV2640 --8bit DVP YUV422(YUYV)--> LCD_CAM --GDMA--> YUV 帧缓存(PSRAM)
 
 ### 2.3 服务层 `stream_server.c`
 
-* **默认 STA**：连 `Stones0505`（账号密码在 menuconfig 里改），DHCP 拿到 IP 后
+* **默认 STA**：连 menuconfig 里配置的路由器（`CAM_STA_SSID` / `CAM_STA_PASSWORD`，克隆后需自行填写），DHCP 拿到 IP 后
   在串口打印 `板子 IP: 192.168.1.142`，局域网内直接用这个 IP 访问；
 * **回落 AP**：20 秒内拿不到 IP 就自己开热点 `SerialLink-CAM` / `12345678` / 192.168.4.1，
   保证换环境也能连上；
@@ -133,7 +131,7 @@ OV2640 --8bit DVP YUV422(YUYV)--> LCD_CAM --GDMA--> YUV 帧缓存(PSRAM)
 Python 虚拟环境（不依赖系统的 `export.ps1`，后者在 v6.1 里会找错 venv 目录）：
 
 ```powershell
-cd C:\Users\stones\Desktop\ESP32_Camera\firmware
+cd firmware
 .\build.ps1 build          # 编译
 .\build.ps1 flash -Port COM3      # 烧写
 .\build.ps1 monitor -Port COM3    # 看日志
@@ -159,8 +157,8 @@ cd C:\Users\stones\Desktop\ESP32_Camera\firmware
 运行后串口日志依次打印：flash/PSRAM 型号 → 引脚表 → 传感器 PID → 支持的格式 →
 自检结果 → `板子 IP: x.x.x.x` → 每 10s 一次的采集统计。
 
-> **原固件备份**：这块板子原来跑的是 SerialLink 固件（v0.0.22 / IDF v5.5.5），烧写前已整片
-> 备份到 `backup/com3_flash_backup_16MB.bin`。要恢复：
+> **原固件备份**：开发时曾把板子原来的 SerialLink 固件整片备份到本地
+> `backup/com3_flash_backup_16MB.bin`（该目录不入库）。要恢复本地备份：
 >
 > ```powershell
 > python -m esptool --chip esp32s3 -p COM3 -b 921600 write_flash 0x0 backup\com3_flash_backup_16MB.bin
@@ -168,7 +166,7 @@ cd C:\Users\stones\Desktop\ESP32_Camera\firmware
 
 ## 五、取图
 
-板子和电脑/手机连在同一个路由器（`Stones0505`）下，直接访问板子 IP：
+板子和电脑/手机连在同一个路由器下，直接访问板子 IP：
 
 1. 浏览器打开 `http://192.168.1.142/`（以串口打印的 IP 为准），或用 `http://esp32cam.local/`；
 2. 页面可直接看实时画面，并点「抓拍一张」「状态」；
