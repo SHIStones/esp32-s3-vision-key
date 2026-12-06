@@ -18,8 +18,10 @@ extern "C" {
 typedef struct {
     int      face_count;        /* 本周期检出的人脸数（过阈值） */
     int      person_count;      /* 本周期检出的人体数（过阈值） */
-    float    last_face_score;
+    float    last_face_score;   /* 本帧"达标"候选的最高分（无达标候选时为 0） */
     float    last_person_score;
+    float    raw_face_score;    /* 本帧全部候选中的人脸最高分（未按阈值截断，0=模型无任何输出） */
+    float    raw_person_score;
     bool     last_hit;          /* 最近一次是否真正触发了按键 */
     char     last_hit_kind[8];  /* "face" / "person" */
     float    last_hit_score;

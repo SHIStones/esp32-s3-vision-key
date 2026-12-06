@@ -6,6 +6,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +27,14 @@ esp_err_t stream_server_start(void);
  * @brief 取当前可访问的 IP 字符串(STA 为路由器分配的地址, AP 模式为 192.168.4.1)
  */
 const char *stream_server_get_ip(void);
+
+/**
+ * @brief 当前是否回落为 AP 模式
+ *
+ * true  = 没连上路由器，板子自己开热点（地址 192.168.4.1，电脑需连该热点才能访问）
+ * false = 已连上路由器，与板子处在同一局域网即可访问
+ */
+bool stream_server_is_ap_mode(void);
 
 /**
  * @brief 运行期应用配置里的热点名称/密码

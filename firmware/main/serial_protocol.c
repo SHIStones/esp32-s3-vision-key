@@ -78,6 +78,24 @@ static void add_status(cJSON *root, const detect_status_t *st)
     cJSON_AddNumberToObject(root, "person_count",     st->person_count);
     cJSON_AddNumberToObject(root, "last_face_score",  st->last_face_score);
     cJSON_AddNumberToObject(root, "last_person_score", st->last_person_score);
+    /* raw_* ：未按阈值截断的最高分，用于上位机实时显示"离达标还差多少"；
+     * 0 表示本帧模型没有任何候选。enable 标志让上位机区分"未启用"与"分数为 0" */
+    cJSON_AddNumberToObject(root, "raw_face_score",   st->raw_face_score);
+    cJSON_AddNumberToObject(root, "raw_person_score", st->raw_person_score);
+    cJSON_AddBoolToObject(root,   "face_enable",      cfg.face_enable);
+    cJSON_AddBoolToObject(root,   "person_enable",    cfg.person_enable);
+
+    /* 网络与实时画面地址：上位机据此展示可点击的流地址，省得用户自己去路由器里翻 IP */
+    const char *ip = stream_server_get_ip();
+    char url_page[32], url_mjpeg[32], url_snapshot[32];
+    snprintf(url_page,     sizeof(url_page),     "http://%s/", ip);
+    snprintf(url_mjpeg,    sizeof(url_mjpeg),    "http://%s/stream", ip);
+    snprintf(url_snapshot, sizeof(url_snapshot), "http://%s/snapshot", ip);
+    cJSON_AddStringToObject(root, "net_mode",      stream_server_is_ap_mode() ? "AP" : "STA");
+    cJSON_AddStringToObject(root, "ip",            ip);
+    cJSON_AddStringToObject(root, "page_url",      url_page);
+    cJSON_AddStringToObject(root, "mjpeg_url",     url_mjpeg);
+    cJSON_AddStringToObject(root, "snapshot_url",  url_snapshot);
     cJSON_AddBoolToObject(root,   "ble_connected",    st->ble_connected);
     /* armed=false 表示刚触发过、还在等目标离开，此时再达标也不会发键 */
     cJSON_AddBoolToObject(root,   "armed",            st->armed);

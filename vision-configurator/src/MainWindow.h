@@ -107,6 +107,16 @@ private:
     QLabel *m_psramBadge    = nullptr;
     QLabel *m_uptimeBadge   = nullptr;
 
+    /* 实时画面（设备连上 Wi-Fi 后由固件上报地址） */
+    QLabel      *m_streamUrlLabel = nullptr;
+    QPushButton *m_openUrlBtn     = nullptr;
+    QPushButton *m_copyUrlBtn     = nullptr;
+    QString      m_pageUrl;
+    QString      m_mjpegUrl;
+    void         updateStreamUrl(const QString &pageUrl, const QString &mjpegUrl,
+                                 const QString &mode, const QString &ip);
+    void         clearStreamUrl();
+
     QPlainTextEdit *m_logEdit = nullptr;
     QComboBox   *m_modeCombo    = nullptr;
     QPushButton *m_pauseLogBtn  = nullptr;

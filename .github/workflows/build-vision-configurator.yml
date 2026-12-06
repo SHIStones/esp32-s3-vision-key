@@ -11,6 +11,7 @@ on:
       - '.github/workflows/**'
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   build-vision-configurator:
@@ -18,6 +19,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
+      # 版本号只从 VisionConfigurator.pro 读一处，避免 zip 名 / artifact 名 / 包内说明各写一份后走偏
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $pro = Join-Path '${{ github.workspace }}' 'vision-configurator\VisionConfigurator.pro'
+          $txt = Get-Content -LiteralPath $pro -Raw
+          if ($txt -match '(?m)^\s*VERSION\s*=\s*([0-9][0-9.]*)') {
+              $v = $Matches[1]
+          } else {
+              throw "VisionConfigurator.pro 里没找到 VERSION"
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Version: $v"
 
       - name: Install Qt 5.15.2 (MSVC2019 x64)
         uses: jurplel/install-qt-action@v4
@@ -41,9 +57,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $root = '${{ github.workspace }}'
+          $ver  = '${{ steps.ver.outputs.version }}'
           $bin  = Join-Path $root 'vision-configurator\build\bin'
           $stage = Join-Path $root 'dist\VisionConfigurator'
-          $zip   = Join-Path $root 'dist\VisionConfigurator-0.1.0-win-x64.zip'
+          $zip   = Join-Path $root "dist\VisionConfigurator-$ver-win-x64.zip"
 
           $wdeploy = (Get-Command windeployqt -ErrorAction SilentlyContinue).Source
           if (-not $wdeploy -and $env:QT_ROOT) { $wdeploy = Join-Path $env:QT_ROOT 'bin\windeployqt.exe' }
@@ -67,7 +84,7 @@ jobs:
               Write-Warning 'VC CRT mergeable dir not found; artifact may miss runtime DLLs'
           }
 
-          $readme = 'VisionConfigurator 0.1.0 - ESP32-S3 vision trigger configurator (Windows x64 portable). Requires Windows 10/11 x64; no Qt or VC++ Redist install needed. Launch VisionConfigurator.exe. Serial default COM3, 115200 8N1.'
+          $readme = "VisionConfigurator $ver - ESP32-S3 vision trigger configurator (Windows x64 portable). Requires Windows 10/11 x64; no Qt or VC++ Redist install needed. Launch VisionConfigurator.exe. Serial default COM3, 115200 8N1."
           Set-Content -Encoding UTF8 (Join-Path $stage 'README.txt') $readme
 
           if (Test-Path $zip) { Remove-Item $zip -Force }
@@ -77,6 +94,6 @@ jobs:
       - name: Upload portable package
         uses: actions/upload-artifact@v4
         with:
-          name: VisionConfigurator-0.1.0-win-x64
-          path: dist/VisionConfigurator-0.1.0-win-x64.zip
+          name: VisionConfigurator-${{ steps.ver.outputs.version }}-win-x64
+          path: dist/VisionConfigurator-${{ steps.ver.outputs.version }}-win-x64.zip
           retention-days: 14

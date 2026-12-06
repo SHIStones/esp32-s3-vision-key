@@ -30,6 +30,13 @@
 
 static const char *TAG = "detect_task";
 
+/* 为了让上位机看到"差一点"的真实分数，模型侧阈值压到这个显示下限，
+ * 未达标的候选也会被返回；是否算命中仍由配置阈值决定，不影响触发逻辑。
+ * 为何不用更低（如 0.05）：实测在平坦/弱纹理场景（对着天花板）MSR 会吐出大量
+ * 伪候选，第二级 MNP 对这些退化框直接饱和到 1.000，导致"空场景也触发"。
+ * 0.30 既能暴露 0.30~阈值 之间的真实分数，又不会把噪声候选放进来。 */
+static constexpr float DISPLAY_SCORE_FLOOR = 0.30f;
+
 static HumanFaceDetect  *s_face = nullptr;
 static PedestrianDetect *s_ped  = nullptr;
 static TaskHandle_t      s_task = nullptr;
@@ -90,14 +97,23 @@ static void detect_loop(void *arg)
 
         detect_status_t st = {};
         float  best_face = 0.f, best_ped = 0.f;
+        float  raw_face  = 0.f, raw_ped  = 0.f;
         int    face_box[4] = {}, ped_box[4] = {};
 
         /* 人脸 */
         int64_t t_face0 = esp_timer_get_time();
         if (cfg.face_enable && s_face) {
-            s_face->set_score_thr(cfg.face_threshold, 0);
+            /* 两级网络（MSR 提框 + MNP 复核）都要把阈值压到下限，
+             * 否则第二级仍按默认阈值过滤，raw 分永远看不到"差一点"的值 */
+            const float faceModelThr = cfg.face_threshold < DISPLAY_SCORE_FLOOR
+                                           ? cfg.face_threshold : DISPLAY_SCORE_FLOOR;
+            s_face->set_score_thr(faceModelThr, 0);
+#if defined(CONFIG_HUMAN_FACE_DETECT_MSRMNP_S8_V1) && CONFIG_HUMAN_FACE_DETECT_MSRMNP_S8_V1
+            s_face->set_score_thr(faceModelThr, 1);
+#endif
             auto &res = s_face->run(img);
             for (const auto &r : res) {
+                if (r.score > raw_face) raw_face = r.score;
                 if (r.score < cfg.face_threshold) continue;
                 st.face_count++;
                 if (r.score > best_face) {
@@ -111,9 +127,12 @@ static void detect_loop(void *arg)
         /* 人体（行人） */
         int64_t t_ped0 = esp_timer_get_time();
         if (cfg.person_enable && s_ped) {
-            s_ped->set_score_thr(cfg.person_threshold, 0);
+            const float personModelThr = cfg.person_threshold < DISPLAY_SCORE_FLOOR
+                                             ? cfg.person_threshold : DISPLAY_SCORE_FLOOR;
+            s_ped->set_score_thr(personModelThr, 0);
             auto &res = s_ped->run(img);
             for (const auto &r : res) {
+                if (r.score > raw_ped) raw_ped = r.score;
                 if (r.score < cfg.person_threshold) continue;
                 st.person_count++;
                 if (r.score > best_ped) {
@@ -213,6 +232,8 @@ static void detect_loop(void *arg)
 
         st.last_face_score   = best_face;
         st.last_person_score = best_ped;
+        st.raw_face_score    = raw_face;
+        st.raw_person_score  = raw_ped;
         st.ble_connected     = ble_hid_kbd_is_connected();
         st.armed             = s_armed;
         if (fired) {

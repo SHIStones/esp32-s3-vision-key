@@ -729,6 +729,11 @@ const char *stream_server_get_ip(void)
     return s_ip_str;
 }
 
+bool stream_server_is_ap_mode(void)
+{
+    return s_ap_mode;
+}
+
 esp_err_t stream_server_start(void)
 {
     ESP_RETURN_ON_ERROR(wifi_start(), TAG, "启动网络失败");

@@ -1,6 +1,9 @@
 #include "MainWindow.h"
 
+#include <QApplication>
+#include <QClipboard>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -15,6 +18,7 @@
 #include <QSerialPortInfo>
 #include <QTextCursor>
 #include <QTextStream>
+#include <QUrl>
 #include <QVBoxLayout>
 
 MainWindow::MainWindow(QWidget *parent) : QWidget(parent) {
@@ -444,7 +448,74 @@ QWidget *MainWindow::buildStatusGroup() {
     grid->addWidget(m_psramBadge, 1, 3);
     grid->addWidget(m_uptimeBadge, 2, 0);
 
+    /* 实时画面地址：设备连上 Wi-Fi 后由固件上报，点击链接直接用系统浏览器打开 */
+    m_streamUrlLabel = new QLabel(QStringLiteral("实时画面: —"));
+    m_streamUrlLabel->setObjectName(QStringLiteral("badgeLabel"));
+    m_streamUrlLabel->setTextFormat(Qt::RichText);
+    m_streamUrlLabel->setOpenExternalLinks(true);          /* 点链接走系统浏览器 */
+    m_streamUrlLabel->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    m_streamUrlLabel->setWordWrap(true);
+
+    m_openUrlBtn = new QPushButton(QStringLiteral("打开实时画面"));
+    m_copyUrlBtn = new QPushButton(QStringLiteral("复制地址"));
+    m_openUrlBtn->setEnabled(false);
+    m_copyUrlBtn->setEnabled(false);
+    m_openUrlBtn->setToolTip(QStringLiteral("用系统默认浏览器打开板子的推流页面"));
+    m_copyUrlBtn->setToolTip(QStringLiteral("把地址复制到剪贴板，方便发给别人或手动粘贴"));
+    connect(m_openUrlBtn, &QPushButton::clicked, this, [this] {
+        if (!m_pageUrl.isEmpty()) QDesktopServices::openUrl(QUrl(m_pageUrl));
+    });
+    connect(m_copyUrlBtn, &QPushButton::clicked, this, [this] {
+        if (m_pageUrl.isEmpty()) return;
+        QApplication::clipboard()->setText(m_pageUrl);
+        logMessage(QStringLiteral("网络"), QStringLiteral("已复制地址: %1").arg(m_pageUrl),
+                   QStringLiteral("#38BDF8"));
+    });
+
+    auto *urlBtns = new QHBoxLayout();
+    urlBtns->setContentsMargins(0, 0, 0, 0);
+    urlBtns->addWidget(m_openUrlBtn);
+    urlBtns->addWidget(m_copyUrlBtn);
+    urlBtns->addStretch();
+
+    grid->addWidget(m_streamUrlLabel, 3, 0, 1, 2);
+    grid->addLayout(urlBtns, 3, 2, 1, 2);
+
     return box;
+}
+
+void MainWindow::clearStreamUrl() {
+    m_pageUrl.clear();
+    m_mjpegUrl.clear();
+    if (m_streamUrlLabel) m_streamUrlLabel->setText(QStringLiteral("实时画面: —"));
+    if (m_openUrlBtn) m_openUrlBtn->setEnabled(false);
+    if (m_copyUrlBtn) m_copyUrlBtn->setEnabled(false);
+}
+
+/* 地址只会变化在 DHCP 续租/掉线重连时，值相同就不重复刷界面，避免每 500ms 重排一次 */
+void MainWindow::updateStreamUrl(const QString &pageUrl, const QString &mjpegUrl,
+                                 const QString &mode, const QString &ip) {
+    if (pageUrl.isEmpty() || ip.isEmpty() || ip == QStringLiteral("0.0.0.0")) {
+        clearStreamUrl();
+        return;
+    }
+    const bool same = (pageUrl == m_pageUrl && m_openUrlBtn->isEnabled());
+    m_mjpegUrl = mjpegUrl;
+    if (same) return;
+
+    m_pageUrl = pageUrl;
+    const QString hint = (mode == QStringLiteral("AP"))
+                             ? QStringLiteral("板子热点，电脑需先连该热点")
+                             : QStringLiteral("与板子同一局域网");
+    m_streamUrlLabel->setText(
+        QStringLiteral("实时画面: <a href=\"%1\" style=\"color:#38BDF8;text-decoration:none\">%1</a>"
+                       "　<span style=\"color:#94A3B8\">(%2)</span>")
+            .arg(pageUrl, hint));
+    m_openUrlBtn->setEnabled(true);
+    m_copyUrlBtn->setEnabled(true);
+    logMessage(QStringLiteral("网络"),
+               QStringLiteral("实时画面地址: %1（%2）").arg(pageUrl, hint),
+               QStringLiteral("#38BDF8"));
 }
 
 /* ----------------------------- 连接控制 ----------------------------- */
@@ -541,6 +612,7 @@ void MainWindow::setConnectedUi(bool connected) {
     m_setBtn->setEnabled(enabled);
     m_testBtn->setEnabled(enabled);
     m_resetBtn->setEnabled(enabled);
+    if (!connected) clearStreamUrl();   /* 掉线后旧的流地址不再可用，避免误点 */
 }
 
 /* ----------------------------- 协议收发 ----------------------------- */
@@ -582,9 +654,22 @@ void MainWindow::handleReply(const QJsonObject &obj) {
 void MainWindow::handleStatusEvent(const QJsonObject &obj) {
     fillStatus(obj);
 
-    /* 状态心跳里带上识别分值与当前阈值，便于判断“没触发”到底是没检测到还是没过阈值 */
-    const double faceScore   = obj.value(QStringLiteral("last_face_score")).toDouble(0.0);
-    const double personScore = obj.value(QStringLiteral("last_person_score")).toDouble(0.0);
+    /* 状态心跳里带上识别分值与当前阈值，便于判断“没触发”到底是没检测到还是没过阈值。
+     * 新固件额外上报 raw_face_score / raw_person_score（未按阈值截断的最高分），
+     * 优先用它，才能看到 0.42 这类“差一点”的真实数值；老固件自动退回 last_* 字段 */
+    const double faceScore = obj.contains(QStringLiteral("raw_face_score"))
+                                 ? obj.value(QStringLiteral("raw_face_score")).toDouble(0.0)
+                                 : obj.value(QStringLiteral("last_face_score")).toDouble(0.0);
+    const double personScore = obj.contains(QStringLiteral("raw_person_score"))
+                                   ? obj.value(QStringLiteral("raw_person_score")).toDouble(0.0)
+                                   : obj.value(QStringLiteral("last_person_score")).toDouble(0.0);
+    /* 以设备侧实际生效的启停为准，界面勾选状态可能还没下发 */
+    const bool faceOn = obj.contains(QStringLiteral("face_enable"))
+                            ? obj.value(QStringLiteral("face_enable")).toBool(m_faceCheck->isChecked())
+                            : m_faceCheck->isChecked();
+    const bool personOn = obj.contains(QStringLiteral("person_enable"))
+                              ? obj.value(QStringLiteral("person_enable")).toBool(m_personCheck->isChecked())
+                              : m_personCheck->isChecked();
     /* 阈值以设备回传的实时值为准（界面输入框可能还没应用），避免"日志显示未达标却已触发"；
      * 新旧协议兼容：没有分阈值时退回总阈值 threshold */
     const double legacyThr = obj.contains(QStringLiteral("threshold"))
@@ -597,8 +682,8 @@ void MainWindow::handleStatusEvent(const QJsonObject &obj) {
                                  ? obj.value(QStringLiteral("person_threshold")).toDouble(legacyThr)
                                  : legacyThr;
     const bool   bleConn     = obj.value(QStringLiteral("ble_connected")).toBool(false);
-    const bool   facePass    = m_faceCheck->isChecked()   && faceScore   >= faceThr;
-    const bool   personPass  = m_personCheck->isChecked() && personScore >= personThr;
+    const bool   facePass    = faceOn   && faceScore   >= faceThr;
+    const bool   personPass  = personOn && personScore >= personThr;
     const bool   pass        = facePass || personPass;
 
     /* 打印节奏完全由设备侧的"日志打印频率"决定：status 事件到了就打一条，
@@ -608,19 +693,21 @@ void MainWindow::handleStatusEvent(const QJsonObject &obj) {
     m_lastPersonScore = personScore;
 
     QStringList parts;
-    if (m_faceCheck->isChecked()) {
+    if (faceOn) {
         parts << QStringLiteral("人脸 %1 %2 (阈值 %3)")
                      .arg(faceScore, 0, 'f', 3)
                      .arg(faceScore >= faceThr ? QStringLiteral("达标") : QStringLiteral("未达标"))
                      .arg(faceThr, 0, 'f', 2);
     }
-    if (m_personCheck->isChecked()) {
+    if (personOn) {
         parts << QStringLiteral("人体 %1 %2 (阈值 %3)")
                      .arg(personScore, 0, 'f', 3)
                      .arg(personScore >= personThr ? QStringLiteral("达标") : QStringLiteral("未达标"))
                      .arg(personThr, 0, 'f', 2);
     }
-    if (parts.isEmpty()) parts << QStringLiteral("检测未启用");
+    if (!faceOn && !personOn) parts << QStringLiteral("检测未启用");
+    else if (!personOn && faceOn) parts << QStringLiteral("人体 未启用");
+    else if (!faceOn && personOn) parts << QStringLiteral("人脸 未启用");
     /* armed=false：上一轮已触发、还没等到目标离开，此时即使达标也不会再发键，
      * 把它显示出来，避免"分数一直达标却没动作"的困惑；老固件没该字段时按 true 处理 */
     const bool armed = obj.contains(QStringLiteral("armed")) ? obj.value(QStringLiteral("armed")).toBool(true) : true;
@@ -707,10 +794,27 @@ void MainWindow::fillConfig(const QJsonObject &c) {
 }
 
 void MainWindow::fillStatus(const QJsonObject &st) {
+    /* 网络与实时画面地址（老固件没有这些字段，保持显示"—"） */
+    if (st.contains(QStringLiteral("page_url"))) {
+        updateStreamUrl(st.value(QStringLiteral("page_url")).toString(),
+                        st.value(QStringLiteral("mjpeg_url")).toString(),
+                        st.value(QStringLiteral("net_mode")).toString(),
+                        st.value(QStringLiteral("ip")).toString());
+    }
     const int faceCount = st.value(QStringLiteral("face_count")).toInt(0);
     const int personCount = st.value(QStringLiteral("person_count")).toInt(0);
-    const double faceScore = st.value(QStringLiteral("last_face_score")).toDouble(0.0);
-    const double personScore = st.value(QStringLiteral("last_person_score")).toDouble(0.0);
+    const double faceScore = st.contains(QStringLiteral("raw_face_score"))
+                                 ? st.value(QStringLiteral("raw_face_score")).toDouble(0.0)
+                                 : st.value(QStringLiteral("last_face_score")).toDouble(0.0);
+    const double personScore = st.contains(QStringLiteral("raw_person_score"))
+                                   ? st.value(QStringLiteral("raw_person_score")).toDouble(0.0)
+                                   : st.value(QStringLiteral("last_person_score")).toDouble(0.0);
+    const bool faceOn = st.contains(QStringLiteral("face_enable"))
+                            ? st.value(QStringLiteral("face_enable")).toBool(true)
+                            : true;
+    const bool personOn = st.contains(QStringLiteral("person_enable"))
+                              ? st.value(QStringLiteral("person_enable")).toBool(true)
+                              : true;
     const bool bleConnected = st.value(QStringLiteral("ble_connected")).toBool(false);
     const bool blePaired = st.value(QStringLiteral("ble_paired")).toBool(false);
     const qint64 freeHeap = st.value(QStringLiteral("free_heap")).toVariant().toLongLong();
@@ -721,10 +825,10 @@ void MainWindow::fillStatus(const QJsonObject &st) {
     setBadge(m_blePairBadge, blePaired, blePaired ? QStringLiteral("已绑定") : QStringLiteral("未绑定"));
     m_faceCountBadge->setText(QStringLiteral("人脸: %1").arg(faceCount));
     m_personCountBadge->setText(QStringLiteral("人体: %1").arg(personCount));
-    m_faceScoreBadge->setText(faceScore > 0 ? QStringLiteral("人脸分: %1").arg(faceScore, 0, 'f', 2)
-                                            : QStringLiteral("人脸分: -"));
-    m_personScoreBadge->setText(personScore > 0 ? QStringLiteral("人体分: %1").arg(personScore, 0, 'f', 2)
-                                                : QStringLiteral("人体分: -"));
+    m_faceScoreBadge->setText(faceOn ? QStringLiteral("人脸分: %1").arg(faceScore, 0, 'f', 3)
+                                     : QStringLiteral("人脸分: 未启用"));
+    m_personScoreBadge->setText(personOn ? QStringLiteral("人体分: %1").arg(personScore, 0, 'f', 3)
+                                         : QStringLiteral("人体分: 未启用"));
     m_heapBadge->setText(QStringLiteral("空闲堆: %1 KB").arg(freeHeap / 1024));
     m_psramBadge->setText(QStringLiteral("空闲 PSRAM: %1 KB").arg(freePsram / 1024));
     m_uptimeBadge->setText(QStringLiteral("运行: %1 s").arg(uptime));
