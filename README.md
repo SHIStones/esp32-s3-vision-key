@@ -21,7 +21,7 @@ ESP32_Camera/
 │     └─ main.c                      启动、上电自检、状态打印
 ├─ vision-configurator/              Qt5 上位机（串口配置 / 状态 / 日志）
 │  ├─ VisionConfigurator.pro         qmake 工程
-│  ├─ build.bat                      本机 release 编译脚本（VS2019 + Qt 5.15.2）
+│  ├─ build.bat                      本机 release 编译脚本（VS2019/2022 + Qt 5.15.2，自动探测路径）
 │  ├─ package.ps1                    绿色免安装包打包脚本（windeployqt + VC 运行库 + zip）
 │  └─ src/                           MainWindow / SerialWorker / SettingsRepository 等
 ├─ tools/
@@ -142,6 +142,10 @@ cd firmware
 
 产物：`firmware\build\bootloader\bootloader.bin`、`firmware\build\partition_table\*.bin`、
 `firmware\build\serialink_camera.bin`（约 966KB，16MB flash 单 app 分区剩余 37%）。
+
+> `build.ps1` 选 IDF 的顺序：`-IdfPath` 参数 → `IDF_PATH` 环境变量 → `<IDF_ROOT>\frameworks\esp-idf-v*`
+> 里版本号最大的那个 → `esp_idf.json` 里登记的默认项。所以同一台机器同时装了 IDF 5.5 和 6.1 也不会挑错
+> （本工程用的是 IDF 6.x 的 DVP 驱动 API，5.5 编不过）。`IDF_ROOT` 默认 `D:\Espressif`。
 
 ## 四、烧写与运行
 

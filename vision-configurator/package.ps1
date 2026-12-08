@@ -6,7 +6,7 @@
 $ErrorActionPreference = 'Stop'
 
 $projDir  = $PSScriptRoot
-$qtBin    = 'C:\Qt\5.15.2\msvc2019_64\bin'
+$qtBin    = if ($env:QTDIR) { Join-Path $env:QTDIR 'bin' } else { 'C:\Qt\5.15.2\msvc2019_64\bin' }
 $ver      = '0.3.0'
 $distRoot = Join-Path $projDir '..\dist'
 $stage    = Join-Path $distRoot 'VisionConfigurator'
@@ -27,10 +27,19 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item (Join-Path $projDir 'build\bin\*') $stage -Recurse -Force
 
 # 4. 补 VC++ 可合并运行库（mergeable CRT，目标机无需另装 VC Redist）
-$crtDir = (Get-ChildItem 'F:\Program Files (x86)\Microsoft Visual Studio\2019\Professional\VC\Redist\MSVC' -Recurse -Directory -Filter 'Microsoft.VC142.CRT' |
+#    自动按 vswhere 找当前安装的 VS（2019 / 2022 均可），再挑 x64 的 MSVC CRT 子目录。
+$vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if (-not (Test-Path $vsWhere)) { $vsWhere = "$env:ProgramFiles\Microsoft Visual Studio\Installer\vswhere.exe" }
+if (-not (Test-Path $vsWhere)) { throw '未找到 vswhere.exe，请安装带 C++ 工作负载的 Visual Studio' }
+$vsPath = (& $vsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+if (-not $vsPath) { throw '未找到 MSVC x64 工具链' }
+$crtRoot = Join-Path $vsPath 'VC\Redist\MSVC'
+if (-not (Test-Path $crtRoot)) { throw "未找到 VC 运行库目录: $crtRoot" }
+$crtDir = (Get-ChildItem $crtRoot -Recurse -Directory -Filter 'Microsoft.VC14*.CRT' |
     Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch 'onecore' } |
+    Sort-Object FullName -Descending |
     Select-Object -First 1).FullName
-if (-not $crtDir) { throw '未找到 VS2019 x64 CRT 目录' }
+if (-not $crtDir) { throw "未找到 VS x64 CRT 目录: $crtRoot" }
 $crtDlls = @(
     'msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll',
     'msvcp140_codecvt_ids.dll','vcruntime140.dll','vcruntime140_1.dll','concrt140.dll'
@@ -46,7 +55,7 @@ VisionConfigurator $ver  —  ESP32-S3 视觉触发配置工具（Windows x64 �
 
 【运行要求】Windows 10 / 11 64 位，无需安装 Qt 或 VC++ 运行库。
 【启动】双击 VisionConfigurator.exe。
-【连接】设备通过 USB 串行/JTAG 接上电脑后，在左侧选择串口号（默认 COM3，115200 8N1），点连接。
+【连接】设备通过 USB 串行/JTAG 接上电脑后，在左侧选择板子的串口号（如 COM3 / COM74，115200 8N1），点连接。
 【说明】
 - 本目录已内置 Qt5 运行时与 VC++ 运行库，可整体拷贝到其它电脑直接运行；请勿删除 platforms / styles / imageformats / iconengines 子目录。
 - 程序会在本机注册表 HKCU 下记住上次选择的串口号与波特率，不写入其它系统目录。
