@@ -87,6 +87,7 @@ private:
     QSpinBox    *m_confirmSpin    = nullptr;
     QLineEdit   *m_apSsidEdit     = nullptr;
     QLineEdit   *m_apPassEdit     = nullptr;
+    QPushButton *m_apPassToggle   = nullptr;   /* 显示/隐藏热点密码，方便核对是否输错 */
     QComboBox   *m_triggerCombo  = nullptr;
     QComboBox   *m_customModCombo = nullptr;
     QComboBox   *m_customKeyCombo = nullptr;
@@ -99,6 +100,9 @@ private:
 
     QLabel *m_bleConnBadge  = nullptr;
     QLabel *m_blePairBadge  = nullptr;
+    QLabel *m_netBadge      = nullptr;   /* 有没有连上路由器 / 为什么没连上 */
+    QLabel *m_ipBadge       = nullptr;   /* 拿到 IP 后的地址 */
+    QLabel *m_rssiBadge     = nullptr;   /* 连上时的信号强度 */
     QLabel *m_faceCountBadge = nullptr;
     QLabel *m_personCountBadge = nullptr;
     QLabel *m_faceScoreBadge = nullptr;
@@ -113,6 +117,7 @@ private:
     QPushButton *m_copyUrlBtn     = nullptr;
     QString      m_pageUrl;
     QString      m_mjpegUrl;
+    QString      m_lastNetState;    /* 上一次的网络状态，只在变化时写日志 */
     void         updateStreamUrl(const QString &pageUrl, const QString &mjpegUrl,
                                  const QString &mode, const QString &ip);
     void         clearStreamUrl();

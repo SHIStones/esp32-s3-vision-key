@@ -1,4 +1,4 @@
-# Build helper: locates a local ESP-IDF installation, activates it and runs idf.py.
+﻿# Build helper: locates a local ESP-IDF installation, activates it and runs idf.py.
 # Usage:  .\build.ps1 build      |  .\build.ps1 flash -Port COM74  |  .\build.ps1 monitor
 #
 # IDF selection order:
@@ -18,6 +18,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Always operate on the firmware project this script lives in, no matter the current directory
+Set-Location -LiteralPath $PSScriptRoot
+
 $idfRoot = $env:IDF_ROOT
 if (-not $idfRoot) { $idfRoot = 'D:\Espressif' }
 
@@ -27,7 +30,7 @@ function Test-IdfDir {
     return (Test-Path -LiteralPath (Join-Path $Path 'tools\idf.py'))
 }
 
-# 为 git 检出的 IDF 找对应的 python 环境（idf6.1_py3.11_env 之类）
+# Pick the python env that matches a git-checked-out IDF (e.g. idf6.1_py3.11_env)
 function Find-PythonFor {
     param([string]$IdfDir, [string]$Root)
     $ver = (Split-Path $IdfDir -Leaf) -replace '^esp-idf-v?', ''
@@ -43,15 +46,15 @@ function Find-PythonFor {
     return $null
 }
 
-# 1) 显式指定
+# 1) explicit parameter
 if ($IdfPath -and (Test-IdfDir $IdfPath)) {
     $idfPath = $IdfPath
 }
-# 2) 环境变量
+# 2) environment variable
 if (-not $idfPath -and (Test-IdfDir $env:IDF_PATH)) {
     $idfPath = $env:IDF_PATH
 }
-# 3) frameworks 下版本号最大的那个
+# 3) newest esp-idf-v* under frameworks
 if (-not $idfPath) {
     $fw = Join-Path $idfRoot 'frameworks'
     if (Test-Path $fw) {
@@ -62,7 +65,7 @@ if (-not $idfPath) {
         if ($cand) { $idfPath = $cand.FullName }
     }
 }
-# 4) 安装器登记的那套
+# 4) whatever the Espressif installer registered
 if (-not $idfPath) {
     $jsonPath = Join-Path $idfRoot 'esp_idf.json'
     if (-not (Test-Path -LiteralPath $jsonPath)) { throw "ESP-IDF not found. Set IDF_ROOT or IDF_PATH (checked $idfRoot)." }
@@ -91,16 +94,29 @@ $env:IDF_PYTHON_ENV_PATH = Split-Path (Split-Path $pythonExe -Parent) -Parent
 Write-Host "[INFO] ESP-IDF : $idfPath"
 Write-Host "[INFO] Python  : $pythonExe"
 
-$activatePy = Join-Path $idfPath 'tools\activate.py'
-$exportPs1 = & $pythonExe $activatePy --export | Select-Object -Last 1
-if (-not (Test-Path -LiteralPath $exportPs1)) { throw "Failed to activate ESP-IDF environment ($exportPs1)" }
-. $exportPs1
-
-$idfPy = Join-Path $idfPath 'tools\idf.py'
+# ESP-IDF's own export.bat picks the python env from PATH; it must see this IDF's python first,
+# otherwise it looks for a <major>.<minor> env that does not exist. Run everything through one
+# cmd session so the exported PATH/IDF_PATH stay together.
+$pythonDir = Split-Path $pythonExe -Parent
+$gitDir = Get-ChildItem (Join-Path $idfRoot 'tools\idf-git') -Directory -ErrorAction SilentlyContinue |
+          Sort-Object Name -Descending | Select-Object -First 1
+$gitCmdDir = if ($gitDir) { Join-Path $gitDir.FullName 'cmd' } else { '' }
 
 function Invoke-IdfPy {
     param([string[]]$IdfArgs)
-    & $pythonExe $idfPy @IdfArgs
+    $bat = Join-Path $env:TEMP 'idf_build_ps1.bat'
+    $lines = @(
+        '@echo off',
+        ('set "IDF_PATH=' + $idfPath + '"'),
+        ('set "IDF_TOOLS_PATH=' + $idfRoot + '"'),
+        ('set "PATH=' + $pythonDir + ';' + $gitCmdDir + ';%PATH%"'),
+        ('call "' + $idfPath + '\export.bat" >nul 2>&1'),
+        ('cd /d "' + $PSScriptRoot + '"'),
+        ('idf.py ' + ($IdfArgs -join ' '))
+    )
+    [IO.File]::WriteAllLines($bat, $lines, [Text.Encoding]::ASCII)
+    & cmd /c "`"$bat`""
+    return $LASTEXITCODE
 }
 
 switch ($Action) {

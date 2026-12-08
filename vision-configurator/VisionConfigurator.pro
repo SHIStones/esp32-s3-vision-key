@@ -7,8 +7,8 @@ msvc:QMAKE_CXXFLAGS += /utf-8
 
 TEMPLATE = app
 TARGET = VisionConfigurator
-VERSION = 0.3.0
-DEFINES += APP_VERSION=\\\"0.3.0\\\"
+VERSION = 0.4.0
+DEFINES += APP_VERSION=\\\"0.4.0\\\"
 
 DESTDIR = $$PWD/build/bin
 OBJECTS_DIR = $$PWD/build/obj

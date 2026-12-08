@@ -361,9 +361,21 @@ QWidget *MainWindow::buildApGroup() {
     m_apPassEdit->setToolTip(QStringLiteral("8~63 位；留空为开放网络。改完点“应用配置”，AP 模式下热点会立即重启"));
     grid->addWidget(m_apPassEdit, 0, 3);
 
-    auto *hint = new QLabel(QStringLiteral("连不上路由器时板子才开热点（192.168.4.1）；STA 模式下修改会在下次回落时生效。"));
+    /* 密码显示开关：核对到底有没有输错（含大小写、末尾多打的字符） */
+    m_apPassToggle = new QPushButton(QStringLiteral("显示"));
+    m_apPassToggle->setCheckable(true);
+    m_apPassToggle->setFixedWidth(60);
+    m_apPassToggle->setToolTip(QStringLiteral("切换显示热点密码，用来核对密码是否输错"));
+    connect(m_apPassToggle, &QPushButton::toggled, this, [this](bool on) {
+        m_apPassEdit->setEchoMode(on ? QLineEdit::Normal : QLineEdit::Password);
+        m_apPassToggle->setText(on ? QStringLiteral("隐藏") : QStringLiteral("显示"));
+    });
+    grid->addWidget(m_apPassToggle, 0, 4);
+
+    auto *hint = new QLabel(QStringLiteral("连不上路由器时板子才开热点（192.168.4.1）；是否连上路由器、拿到什么 IP，看下方“设备状态”的网络那一格。"));
     hint->setObjectName(QStringLiteral("hintLabel"));
-    grid->addWidget(hint, 1, 0, 1, 4);
+    hint->setWordWrap(true);
+    grid->addWidget(hint, 1, 0, 1, 5);
 
     return box;
 }
@@ -425,6 +437,9 @@ QWidget *MainWindow::buildStatusGroup() {
 
     m_bleConnBadge  = new QLabel(QStringLiteral("蓝牙 未连接"));
     m_blePairBadge  = new QLabel(QStringLiteral("未绑定"));
+    m_netBadge      = new QLabel(QStringLiteral("网络: —"));
+    m_ipBadge       = new QLabel(QStringLiteral("IP: —"));
+    m_rssiBadge     = new QLabel(QStringLiteral("信号: —"));
     m_faceCountBadge = new QLabel(QStringLiteral("人脸: 0"));
     m_personCountBadge = new QLabel(QStringLiteral("人体: 0"));
     m_faceScoreBadge = new QLabel(QStringLiteral("人脸分: -"));
@@ -433,20 +448,26 @@ QWidget *MainWindow::buildStatusGroup() {
     m_psramBadge    = new QLabel(QStringLiteral("空闲 PSRAM: 0 KB"));
     m_uptimeBadge   = new QLabel(QStringLiteral("运行: 0 s"));
 
-    for (QLabel *b : {m_bleConnBadge, m_blePairBadge, m_faceCountBadge, m_personCountBadge,
+    for (QLabel *b : {m_bleConnBadge, m_blePairBadge, m_netBadge, m_ipBadge, m_rssiBadge,
+                      m_faceCountBadge, m_personCountBadge,
                       m_faceScoreBadge, m_personScoreBadge, m_heapBadge, m_psramBadge, m_uptimeBadge}) {
         b->setObjectName(QStringLiteral("badgeLabel"));
     }
+    m_netBadge->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_ipBadge->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
     grid->addWidget(m_bleConnBadge, 0, 0);
     grid->addWidget(m_blePairBadge, 0, 1);
-    grid->addWidget(m_faceCountBadge, 0, 2);
-    grid->addWidget(m_personCountBadge, 0, 3);
-    grid->addWidget(m_faceScoreBadge, 1, 0);
-    grid->addWidget(m_personScoreBadge, 1, 1);
-    grid->addWidget(m_heapBadge, 1, 2);
-    grid->addWidget(m_psramBadge, 1, 3);
-    grid->addWidget(m_uptimeBadge, 2, 0);
+    grid->addWidget(m_netBadge, 0, 2);
+    grid->addWidget(m_ipBadge, 0, 3);
+    grid->addWidget(m_faceCountBadge, 1, 0);
+    grid->addWidget(m_personCountBadge, 1, 1);
+    grid->addWidget(m_faceScoreBadge, 1, 2);
+    grid->addWidget(m_personScoreBadge, 1, 3);
+    grid->addWidget(m_heapBadge, 2, 0);
+    grid->addWidget(m_psramBadge, 2, 1);
+    grid->addWidget(m_rssiBadge, 2, 2);
+    grid->addWidget(m_uptimeBadge, 2, 3);
 
     /* 实时画面地址：设备连上 Wi-Fi 后由固件上报，点击链接直接用系统浏览器打开 */
     m_streamUrlLabel = new QLabel(QStringLiteral("实时画面: —"));
@@ -823,6 +844,92 @@ void MainWindow::fillStatus(const QJsonObject &st) {
 
     setBadge(m_bleConnBadge, bleConnected, bleConnected ? QStringLiteral("蓝牙 已连接") : QStringLiteral("蓝牙 未连接"));
     setBadge(m_blePairBadge, blePaired, blePaired ? QStringLiteral("已绑定") : QStringLiteral("未绑定"));
+
+    /* ---- 网络：到底连没连上路由器 / 拿到什么 IP / 为什么没连上 ---- */
+    auto styleBadge = [](QLabel *b, const QString &state, const QString &text, const QString &tip) {
+        b->setText(text);
+        b->setProperty("state", state);
+        b->setToolTip(tip);
+        b->style()->unpolish(b);
+        b->style()->polish(b);
+    };
+
+    const QString wifiState = st.value(QStringLiteral("wifi_state")).toString();
+    const QString wifiSsid  = st.value(QStringLiteral("wifi_ssid")).toString();
+    const QString reason    = st.value(QStringLiteral("wifi_reason")).toString();
+    const QString netMode   = st.value(QStringLiteral("net_mode")).toString();
+    const QString ip        = st.value(QStringLiteral("ip")).toString();
+    const int     rssi      = st.value(QStringLiteral("wifi_rssi")).toInt(0);
+
+    /* 老固件没有 wifi_state，退回按 net_mode 判断 */
+    const QString state = wifiState.isEmpty()
+                              ? (netMode.compare(QStringLiteral("STA"), Qt::CaseInsensitive) == 0
+                                     ? QStringLiteral("connected") : QStringLiteral("ap"))
+                              : wifiState;
+    const QString ssidText = wifiSsid.isEmpty() ? QStringLiteral("路由器") : wifiSsid;
+
+    QString netText, netState, netTip, ipText, rssiText;
+    if (state == QLatin1String("connected")) {
+        netText  = QStringLiteral("网络: 已连上 WiFi");
+        netState = QStringLiteral("on");
+        netTip   = QStringLiteral("已连上 %1，电脑与板子在同一局域网即可直接访问").arg(ssidText);
+        ipText   = QStringLiteral("IP: %1").arg(ip);
+        if (rssi != 0) {
+            const QString q = rssi > -55 ? QStringLiteral("强")
+                            : rssi > -70 ? QStringLiteral("中") : QStringLiteral("弱");
+            rssiText = QStringLiteral("信号: %1 dBm（%2）").arg(rssi).arg(q);
+        } else {
+            rssiText = QStringLiteral("信号: —");
+        }
+    } else if (state == QLatin1String("connecting")) {
+        netText  = QStringLiteral("网络: 正在连接…");
+        netState = QStringLiteral("warn");
+        netTip   = QStringLiteral("正在连接 %1，最多等 20 秒").arg(ssidText);
+        ipText   = QStringLiteral("IP: 等待分配");
+        rssiText = QStringLiteral("信号: —");
+    } else if (state == QLatin1String("failed")) {
+        netText  = QStringLiteral("网络: 未连上路由器");
+        netState = QStringLiteral("err");
+        netTip   = reason.isEmpty() ? QStringLiteral("连接失败") : reason;
+        ipText   = QStringLiteral("IP: %1（热点）").arg(ip);
+        rssiText = QStringLiteral("信号: —");
+    } else if (state == QLatin1String("disabled")) {
+        netText  = QStringLiteral("网络: 未配置路由器");
+        netState = QStringLiteral("off");
+        netTip   = QStringLiteral("固件编译时没填路由器 SSID，板子直接开热点");
+        ipText   = QStringLiteral("IP: %1（热点）").arg(ip);
+        rssiText = QStringLiteral("信号: —");
+    } else {   /* ap */
+        netText  = QStringLiteral("网络: 热点模式");
+        netState = QStringLiteral("warn");
+        netTip   = QStringLiteral("板子开了热点，电脑需先连这个热点才能访问");
+        ipText   = QStringLiteral("IP: %1（热点）").arg(ip);
+        rssiText = QStringLiteral("信号: —");
+    }
+
+    styleBadge(m_netBadge, netState, netText, netTip);
+    styleBadge(m_ipBadge, netState, ipText,
+               ip.isEmpty() ? QStringLiteral("还没拿到地址") : ip);
+    styleBadge(m_rssiBadge, QStringLiteral("off"), rssiText, QString());
+
+    /* 状态变化时写一条日志，便于回溯"什么时候连上/断开、什么原因" */
+    const QString netKey = state + QLatin1Char('|') + reason + QLatin1Char('|') + ip;
+    if (netKey != m_lastNetState) {
+        m_lastNetState = netKey;
+        QString detail = netText;
+        if (state == QLatin1String("connected")) {
+            detail += QStringLiteral(" %1，IP %2").arg(ssidText, ip);
+        } else if (state == QLatin1String("failed")) {
+            detail += QStringLiteral(" %1：%2").arg(ssidText, reason.isEmpty() ? QStringLiteral("连接失败") : reason);
+        } else if (state == QLatin1String("disabled")) {
+            detail += QStringLiteral("（固件未配置 SSID）");
+        }
+        logMessage(QStringLiteral("网络"), detail,
+                   state == QLatin1String("connected") ? QStringLiteral("#047857")
+                 : state == QLatin1String("failed")    ? QStringLiteral("#B91C1C")
+                                                       : QStringLiteral("#B45309"));
+    }
+
     m_faceCountBadge->setText(QStringLiteral("人脸: %1").arg(faceCount));
     m_personCountBadge->setText(QStringLiteral("人体: %1").arg(personCount));
     m_faceScoreBadge->setText(faceOn ? QStringLiteral("人脸分: %1").arg(faceScore, 0, 'f', 3)

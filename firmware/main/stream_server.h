@@ -44,6 +44,27 @@ bool stream_server_is_ap_mode(void);
  */
 esp_err_t stream_server_apply_ap_config(void);
 
+/**
+ * @brief Wi-Fi 状态（给上位机显示"到底连没连上路由器"）
+ *
+ * 返回值固定为以下几个字符串之一：
+ *   "disabled"   编译期没配路由器 SSID，直接开的 AP
+ *   "connecting" 正在连路由器（或连接断了正在重连）
+ *   "connected"  已连上路由器并拿到 IP
+ *   "failed"     连路由器失败，已回落 AP（具体原因见 stream_server_get_fail_reason）
+ *   "ap"         AP 热点已就绪
+ */
+const char *stream_server_get_wifi_state(void);
+
+/** @brief 板子尝试连接的路由器 SSID（没配置时返回空串） */
+const char *stream_server_get_target_ssid(void);
+
+/** @brief 连不上路由器时的原因描述，如"密码错误" / "找不到该 WiFi"；已连上时为空串 */
+const char *stream_server_get_fail_reason(void);
+
+/** @brief 当前 Wi-Fi 信号强度(dBm)，非 connected 状态返回 0 */
+int stream_server_get_rssi(void);
+
 #ifdef __cplusplus
 }
 #endif

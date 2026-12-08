@@ -44,6 +44,20 @@ static SemaphoreHandle_t s_got_ip;
 static char s_ip_str[16] = "0.0.0.0";
 static bool s_ap_mode;
 
+/* Wi-Fi 连接状态机：上位机靠这几个量回答"到底连没连上路由器、为什么没连上" */
+typedef enum {
+    WIFI_ST_DISABLED = 0,   /* 编译期没配 SSID，直接开热点 */
+    WIFI_ST_CONNECTING,     /* 正在连/正在重连 */
+    WIFI_ST_CONNECTED,      /* 已拿到 IP */
+    WIFI_ST_FAILED,         /* 连不上，已回落 AP */
+    WIFI_ST_AP,             /* 热点已就绪（AP 回落） */
+} wifi_state_t;
+
+static volatile wifi_state_t s_wifi_state = WIFI_ST_DISABLED;
+static char s_target_ssid[33];   /* 编译期配置的路由器 SSID，供上位机显示 */
+static char s_fail_reason[96];   /* 最近一次失败原因（中文 + 原因码，直接给用户看） */
+static volatile int s_rssi;      /* 最近一次拿到的信号强度 */
+
 /* ------------------------------ 首页 ------------------------------ */
 
 static const char INDEX_HTML[] =
@@ -551,18 +565,58 @@ static esp_err_t info_get(httpd_req_t *req)
 
 /* ------------------------------ Wi-Fi 与 HTTP 启动 ------------------------------ */
 
+/* 把 ESP-IDF 的断开原因码翻译成人话，直接回答"密码对不对" */
+static void set_fail_reason_from_code(uint8_t reason)
+{
+    const char *text;
+    switch (reason) {
+    case WIFI_REASON_NO_AP_FOUND:
+        text = "找不到该 WiFi（SSID 不对或路由器不在范围内）";
+        break;
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_MIC_FAILURE:
+        text = "密码错误";
+        break;
+    case WIFI_REASON_ASSOC_FAIL:
+    case WIFI_REASON_CONNECTION_FAIL:
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+        text = "连接被拒绝（加密方式或 MAC 过滤）";
+        break;
+    case WIFI_REASON_BEACON_TIMEOUT:
+        text = "信号丢失（距离太远）";
+        break;
+    default:
+        text = "连接失败";
+        break;
+    }
+    snprintf(s_fail_reason, sizeof(s_fail_reason), "%s（原因码 %u）", text, (unsigned)reason);
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        s_wifi_state = WIFI_ST_CONNECTING;
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        ESP_LOGW(TAG, "STA 断开, 1 秒后重连");
+        wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *)data;
+        if (d) {
+            set_fail_reason_from_code(d->reason);
+            ESP_LOGW(TAG, "STA 断开: %s", s_fail_reason);
+        }
+        s_wifi_state = WIFI_ST_CONNECTING;
+        s_rssi = 0;
         vTaskDelay(pdMS_TO_TICKS(1000));
         esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        s_wifi_state = WIFI_ST_CONNECTING;   /* 关联成功但还没拿到 IP */
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         snprintf(s_ip_str, sizeof(s_ip_str), IPSTR, IP2STR(&e->ip_info.ip));
+        s_wifi_state = WIFI_ST_CONNECTED;
+        s_fail_reason[0] = '\0';
         ESP_LOGI(TAG, "已连接路由器, 板子 IP: %s", s_ip_str);
         if (s_got_ip) {
             xSemaphoreGive(s_got_ip);
@@ -584,9 +638,12 @@ static esp_err_t wifi_netif_common(void)
 /* 以 STA 方式连接路由器; 成功返回 ESP_OK 并填充 s_ip_str */
 static esp_err_t wifi_start_sta(void)
 {
+    snprintf(s_target_ssid, sizeof(s_target_ssid), "%s", CONFIG_CAM_STA_SSID);
     if (strlen(CONFIG_CAM_STA_SSID) == 0) {
+        s_wifi_state = WIFI_ST_DISABLED;
         return ESP_ERR_INVALID_STATE;
     }
+    s_wifi_state = WIFI_ST_CONNECTING;
 
     s_got_ip = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(s_got_ip, ESP_ERR_NO_MEM, TAG, "创建信号量失败");
@@ -611,6 +668,10 @@ static esp_err_t wifi_start_sta(void)
 
     if (xSemaphoreTake(s_got_ip, pdMS_TO_TICKS(20000)) != pdTRUE) {
         ESP_LOGW(TAG, "20 秒内没拿到 IP, 回落到 AP 模式");
+        s_wifi_state = WIFI_ST_FAILED;
+        if (s_fail_reason[0] == '\0') {
+            snprintf(s_fail_reason, sizeof(s_fail_reason), "20 秒内没连上（未收到路由器响应）");
+        }
         esp_wifi_stop();
         esp_netif_destroy_default_wifi(s_netif_sta);
         s_netif_sta = NULL;
@@ -679,6 +740,11 @@ esp_err_t stream_server_apply_ap_config(void)
 static esp_err_t wifi_start_ap(void)
 {
     s_ap_mode = true;
+    /* 若是"连路由器失败后回落"，保留 FAILED 让上位机知道连过但没成功；
+     * 若是压根没配 SSID，则保持 DISABLED（未配置） */
+    if (s_wifi_state != WIFI_ST_FAILED) {
+        s_wifi_state = WIFI_ST_AP;
+    }
     s_netif_ap = esp_netif_create_default_wifi_ap();
 
     wifi_config_t wc;
@@ -732,6 +798,40 @@ const char *stream_server_get_ip(void)
 bool stream_server_is_ap_mode(void)
 {
     return s_ap_mode;
+}
+
+const char *stream_server_get_wifi_state(void)
+{
+    switch (s_wifi_state) {
+    case WIFI_ST_CONNECTED:  return "connected";
+    case WIFI_ST_CONNECTING: return "connecting";
+    case WIFI_ST_FAILED:     return "failed";
+    case WIFI_ST_AP:         return "ap";
+    case WIFI_ST_DISABLED:
+    default:                 return "disabled";
+    }
+}
+
+const char *stream_server_get_target_ssid(void)
+{
+    return s_target_ssid;
+}
+
+const char *stream_server_get_fail_reason(void)
+{
+    return s_fail_reason;
+}
+
+int stream_server_get_rssi(void)
+{
+    if (s_wifi_state != WIFI_ST_CONNECTED) {
+        return 0;
+    }
+    wifi_ap_record_t ap = {0};
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        s_rssi = ap.rssi;
+    }
+    return s_rssi;
 }
 
 esp_err_t stream_server_start(void)

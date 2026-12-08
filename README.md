@@ -328,16 +328,26 @@ cmd /c build.bat          # 产物 build\bin\VisionConfigurator.exe
 
 事件：
 
-* `{"evt":"status","threshold":..,"face_threshold":..,"person_threshold":..,"face_count":..,"person_count":..,"last_face_score":..,"last_person_score":..,"raw_face_score":..,"raw_person_score":..,"face_enable":..,"person_enable":..,"ble_connected":..,"armed":..,"ble_paired":..,"free_heap":..,"free_psram":..,"uptime_s":..}`
+* `{"evt":"status","threshold":..,"face_threshold":..,"person_threshold":..,"face_count":..,"person_count":..,"last_face_score":..,"last_person_score":..,"raw_face_score":..,"raw_person_score":..,"face_enable":..,"person_enable":..,"ble_connected":..,"armed":..,"ble_paired":..,"free_heap":..,"free_psram":..,"uptime_s":..,"net_mode":..,"ip":..,"wifi_state":..,"wifi_ssid":..,"wifi_rssi":..,"wifi_reason":..}`
   按 `log_ms` 推送。`last_*_score` 只统计**已过阈值**的候选（无达标候选时恒为 0）；
   `raw_*_score` 是**未按阈值截断**的最高分，用于看"离达标还差多少"。为了让这些"差一点"的候选
   也被模型返回，固件把模型侧阈值压到显示下限 0.30（触发判定仍用配置阈值，互不影响）。
   下限没有取更低：实测在弱纹理场景（对着天花板）把阈值压到 0.05 时，MSR 会吐出大量伪候选，
   第二级 MNP 对退化框直接饱和到 1.000，空场景也会误触发。`*_enable` 让上位机区分"未启用"与"分数为 0"；
+  注意 `raw_face_score` 恒为 `0.000` 的含义是**这一帧连人脸框都没框出来**（模型没找到人脸），不是
+  "有脸但分数低"——把镜头对准人脸的正面再测，分数就会正常跳动；
 * 同一条 `status` 里还带 `net_mode`（`STA`/`AP`）、`ip` 以及三个可直接使用的地址：`page_url`
   （推流预览页）、`mjpeg_url`（裸 MJPEG）、`snapshot_url`（单帧）。上位机据此在"设备状态"里显示
   可点击的实时画面地址，点一下就用系统浏览器打开——用户不用再去路由器里翻板子 IP。AP 回落模式下
   地址是 `http://192.168.4.1/`，需要先让电脑连上板子开的热点；
+* 连不上路由器时，光看 `net_mode:"AP"` 分不清"没配 WiFi"还是"密码错了"，所以再补 4 个字段：
+  `wifi_state`（`disabled` 未配置 SSID / `connecting` 连接中 / `connected` 已连上 / `failed` 失败 /
+  `ap` 热点模式）、`wifi_ssid`（编译期配置的目标 SSID）、`wifi_rssi`（连上时的 dBm，未连上为 0）、
+  `wifi_reason`（失败原因的中文说明 + 底层原因码，如"密码错误（原因码 15）"）。上位机"设备状态"里
+  用绿/黄/红三色徽标显示"已连上 WiFi / 热点模式 / 未连上路由器"，并单独一格显示拿到的 IP，鼠标
+  悬停可看到完整失败原因，状态变化时日志里也记一条；
+* 热点（AP 回落模式）的密码输入框旁有"显示/隐藏"开关，用来核对密码有没有输错、末尾是否多打了
+  字符——这一步能把"连不上"里最常见的两个原因（SSID 不在范围内 / 密码不对）直接区分开；
 * `{"evt":"hit","kind":..,"score":..,"box":[x0,y0,x1,y1],"action":..,"threshold":..,"ts":..}`。
 
 ### 9.3 防误检（对着天花板也报命中）

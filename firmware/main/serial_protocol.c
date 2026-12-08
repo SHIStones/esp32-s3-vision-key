@@ -93,6 +93,11 @@ static void add_status(cJSON *root, const detect_status_t *st)
     snprintf(url_snapshot, sizeof(url_snapshot), "http://%s/snapshot", ip);
     cJSON_AddStringToObject(root, "net_mode",      stream_server_is_ap_mode() ? "AP" : "STA");
     cJSON_AddStringToObject(root, "ip",            ip);
+    /* 连接状态：让上位机能直接回答"到底连没连上路由器、为什么没连上" */
+    cJSON_AddStringToObject(root, "wifi_state",    stream_server_get_wifi_state());
+    cJSON_AddStringToObject(root, "wifi_ssid",     stream_server_get_target_ssid());
+    cJSON_AddNumberToObject(root, "wifi_rssi",     stream_server_get_rssi());
+    cJSON_AddStringToObject(root, "wifi_reason",   stream_server_get_fail_reason());
     cJSON_AddStringToObject(root, "page_url",      url_page);
     cJSON_AddStringToObject(root, "mjpeg_url",     url_mjpeg);
     cJSON_AddStringToObject(root, "snapshot_url",  url_snapshot);

@@ -100,6 +100,8 @@ public:
             }
             QLabel#badgeLabel[state="on"] { background-color: #ECFDF5; border-color: #A7F3D0; color: #047857; }
             QLabel#badgeLabel[state="off"] { background-color: #F1F5F9; border-color: #E2E8F0; color: #64748B; }
+            QLabel#badgeLabel[state="warn"] { background-color: #FFFBEB; border-color: #FDE68A; color: #B45309; }
+            QLabel#badgeLabel[state="err"]  { background-color: #FEF2F2; border-color: #FECACA; color: #B91C1C; }
 
             QCheckBox { color: #1E293B; font-size: 9pt; font-weight: 500; spacing: 4px; }
 
