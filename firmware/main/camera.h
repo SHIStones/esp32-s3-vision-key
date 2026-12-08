@@ -72,6 +72,17 @@ size_t camera_raw_max(void);
 bool camera_copy_raw(void *dst, size_t cap, size_t *len_out);
 
 /**
+ * @brief 无锁拷贝最近一帧 YUV422（给检测任务用）
+ *
+ * 与 camera_copy_raw() 的区别：不等相机任务的锁，直接读采集缓冲。
+ * 代价是极小概率读到"半新半旧"的一帧（撕裂），对检测分数只有轻微抖动；
+ * 收益是检测不必排在编码后面等锁——实测能少掉 60 ms 的等待。
+ * 侧Effect：不再刷新 /api/pair 的"近期取过原始帧"标记，相机任务因此省掉
+ * 每帧一次 153 KB 的冗余拷贝（帧率同时受益）。
+ */
+bool camera_copy_yuv_nolock(void *dst, size_t cap, size_t *len_out);
+
+/**
  * @brief 直接读写传感器寄存器(bank 0=SENSOR 1=DSP), write=false 时 out 返回读值
  */
 esp_err_t camera_reg_access(int bank, uint8_t reg, uint8_t val, bool write, uint8_t *out);

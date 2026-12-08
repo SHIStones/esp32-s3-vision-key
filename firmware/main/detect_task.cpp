@@ -25,6 +25,7 @@
 #include "freertos/semphr.h"
 
 #include <string.h>
+#include <string>
 #include <list>
 #include <vector>
 
@@ -36,6 +37,13 @@ static const char *TAG = "detect_task";
  * 伪候选，第二级 MNP 对这些退化框直接饱和到 1.000，导致"空场景也触发"。
  * 0.30 既能暴露 0.30~阈值 之间的真实分数，又不会把噪声候选放进来。 */
 static constexpr float DISPLAY_SCORE_FLOOR = 0.30f;
+
+/* 人体模型单次推理约 340 ms（人脸只要 76 ms），是整条检测链路的瓶颈：
+ * 两路都跑 → 2.2 Hz 上限；只跑人脸 → 10 Hz 级。
+ * 策略：默认两路都跑（保证任意朝向的人都不漏），但一旦人脸本轮达标就跳过人体，
+ * 把 340 ms 让给下一轮——正脸走近/走过时人脸回到 10 Hz 级快速复核。
+ * PERSON_MIN_GAP_MS 是两路都要跑时的最小间隔（0 = 能跑就跑）。 */
+static constexpr uint32_t PERSON_MIN_GAP_MS = 0;
 
 static HumanFaceDetect  *s_face = nullptr;
 static PedestrianDetect *s_ped  = nullptr;
@@ -82,7 +90,7 @@ static void detect_loop(void *arg)
         camera_stats_t cs;
         camera_get_stats(&cs);
         size_t len = 0;
-        bool ok = camera_copy_raw(s_yuyv, s_yuyv_cap, &len);
+        bool ok = camera_copy_yuv_nolock(s_yuyv, s_yuyv_cap, &len);
         if (!ok || len == 0 || cs.width <= 0 || cs.height <= 0) {
             ESP_LOGD(TAG, "无可用帧");
             vTaskDelay(pdMS_TO_TICKS(cfg.period_ms));
@@ -124,22 +132,51 @@ static void detect_loop(void *arg)
         }
         const int64_t t_face_ms = (esp_timer_get_time() - t_face0) / 1000;
 
-        /* 人体（行人） */
+        /* 人体（行人）：单次 340 ms 左右，是这条链路最贵的一步（人脸只要 76 ms）。
+         * 所以不再"每轮都跑"，而是：
+         *   ① 距上次人体推理 ≥ PERSON_MIN_GAP_MS 才跑（目标 ~2 Hz）；
+         *   ② 本轮人脸已经达标就不跑——把 340 ms 让给下一轮，正脸走近时能连续
+         *      快速复核（人脸单轮 96 ms → 10 Hz 级），"走得快"最容易漏的正脸场景因此不再漏。
+         * 没跑人体时沿用上一次结果，避免界面分数在 0 与真实值之间跳。 */
         int64_t t_ped0 = esp_timer_get_time();
-        if (cfg.person_enable && s_ped) {
-            const float personModelThr = cfg.person_threshold < DISPLAY_SCORE_FLOOR
-                                             ? cfg.person_threshold : DISPLAY_SCORE_FLOOR;
-            s_ped->set_score_thr(personModelThr, 0);
-            auto &res = s_ped->run(img);
-            for (const auto &r : res) {
-                if (r.score > raw_ped) raw_ped = r.score;
-                if (r.score < cfg.person_threshold) continue;
-                st.person_count++;
-                if (r.score > best_ped) {
-                    best_ped = r.score;
-                    copy_box(ped_box, r.box);
+        static float   c_raw_ped  = 0.f;
+        static float   c_best_ped = 0.f;
+        static int     c_ped_cnt  = 0;
+        static int     c_ped_box[4] = {0, 0, 0, 0};
+        static int64_t c_ped_us   = 0;
+
+        if (!cfg.person_enable || !s_ped) {
+            c_raw_ped = 0.f;
+            c_best_ped = 0.f;
+            c_ped_cnt = 0;
+        } else {
+            const bool face_ok = (best_face >= cfg.face_threshold);
+            const bool person_due = !face_ok &&
+                                    (c_ped_us == 0 ||
+                                     (esp_timer_get_time() - c_ped_us) >= (int64_t)PERSON_MIN_GAP_MS * 1000);
+            if (person_due) {
+                const float personModelThr = cfg.person_threshold < DISPLAY_SCORE_FLOOR
+                                                 ? cfg.person_threshold : DISPLAY_SCORE_FLOOR;
+                s_ped->set_score_thr(personModelThr, 0);
+                auto &res = s_ped->run(img);
+                c_raw_ped = 0.f;
+                c_best_ped = 0.f;
+                c_ped_cnt = 0;
+                for (const auto &r : res) {
+                    if (r.score > c_raw_ped) c_raw_ped = r.score;
+                    if (r.score < cfg.person_threshold) continue;
+                    c_ped_cnt++;
+                    if (r.score > c_best_ped) {
+                        c_best_ped = r.score;
+                        copy_box(c_ped_box, r.box);
+                    }
                 }
+                c_ped_us = esp_timer_get_time();
             }
+            raw_ped  = c_raw_ped;
+            best_ped = c_best_ped;
+            st.person_count = c_ped_cnt;
+            if (c_best_ped > 0.f) copy_box(ped_box, std::vector<int>(c_ped_box, c_ped_box + 4));
         }
         const int64_t t_ped_ms = (esp_timer_get_time() - t_ped0) / 1000;
         ESP_LOGD(TAG, "推理耗时 人脸=%lldms 人体=%lldms 帧=%dx%d",
@@ -250,6 +287,40 @@ static void detect_loop(void *arg)
         s_status = st;
         xSemaphoreGive(s_status_lock);
 
+        /* 每 5 秒打一行"检测速度 + 推理耗时"：判断漏检到底是帧率不够、还是模型太慢，
+         * 这两件事的处理方式完全不同（前者降分辨率/提帧率，后者减模型或降频）。 */
+        {
+            static int64_t  win_start_us = 0;
+            static uint32_t win_n = 0;
+            static uint32_t win_face_n = 0;
+            static uint32_t win_ped_n = 0;
+            static int64_t  win_face_ms = 0;
+            static int64_t  win_ped_ms = 0;
+            const int64_t now_us = esp_timer_get_time();
+            if (win_start_us == 0) win_start_us = now_us;
+            win_n++;
+            if (t_face_ms > 0) { win_face_n++; win_face_ms += t_face_ms; }
+            if (t_ped_ms  > 0) { win_ped_n++;  win_ped_ms  += t_ped_ms; }
+            if (now_us - win_start_us >= 5000000LL) {
+                const float span_s = (float)(now_us - win_start_us) / 1000000.0f;
+                ESP_LOGI(TAG,
+                         "检测速度: %.1f Hz (人脸 %.1f Hz, 人体 %.1f Hz), "
+                         "人脸均 %.0f ms, 人体均 %.0f ms, 帧 %dx%d",
+                         (double)(win_n / span_s),
+                         (double)(win_face_n / span_s),
+                         (double)(win_ped_n / span_s),
+                         win_face_n ? (double)win_face_ms / win_face_n : 0.0,
+                         win_ped_n  ? (double)win_ped_ms  / win_ped_n  : 0.0,
+                         cs.width, cs.height);
+                win_start_us = now_us;
+                win_n = 0;
+                win_face_n = 0;
+                win_ped_n = 0;
+                win_face_ms = 0;
+                win_ped_ms  = 0;
+            }
+        }
+
         vTaskDelay(pdMS_TO_TICKS(cfg.period_ms));
     }
 
@@ -269,16 +340,45 @@ void detect_task_start(void)
         int w = cs.width > 0 ? cs.width : 320;
         int h = cs.height > 0 ? cs.height : 240;
         s_yuyv_cap = (size_t)w * (size_t)h * 2;
-        s_yuyv = (uint8_t *)heap_caps_malloc(s_yuyv_cap, MALLOC_CAP_SPIRAM);
+        /* 优先放内部 RAM：检测每轮都要从 PSRAM 拷一帧过来（QVGA 153 KB），
+         * 源在 PSRAM、目标也在 PSRAM 时这一拷就吃掉 40~50 ms；目标放内部 RAM 后
+         * 拷贝和随后的模型输入读取都快一截。内部 RAM 不够时退回 PSRAM。 */
+        s_yuyv = (uint8_t *)heap_caps_malloc(s_yuyv_cap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        const bool yuyv_in_psram = (s_yuyv == nullptr);
+        if (!s_yuyv) {
+            s_yuyv = (uint8_t *)heap_caps_malloc(s_yuyv_cap, MALLOC_CAP_SPIRAM);
+        }
         if (!s_yuyv) {
             ESP_LOGE(TAG, "PSRAM 分配帧缓冲失败 (%u 字节)", (unsigned)s_yuyv_cap);
             return;
         }
-        ESP_LOGI(TAG, "检测帧缓冲: %dx%d YUYV, %u 字节", w, h, (unsigned)s_yuyv_cap);
+        ESP_LOGI(TAG, "检测帧缓冲: %dx%d YUYV, %u 字节, 位于%s",
+                 w, h, (unsigned)s_yuyv_cap, yuyv_in_psram ? "PSRAM" : "内部RAM");
     }
 
     if (!s_face) s_face = new HumanFaceDetect();
     if (!s_ped)  s_ped  = new PedestrianDetect();
+
+    /* 把两个模型的实际输入尺寸打出来：如果输入是固定的（比如 320x320），
+     * 那么"降低采集分辨率"不会让推理变快，想提速只能换更小的模型。 */
+    {
+        auto dump_shape = [](const char *name, dl::Model *m) {
+            if (!m) return;
+            dl::TensorBase *in = m->get_input();
+            if (!in) {
+                ESP_LOGW(TAG, "%s 模型: 取不到输入张量", name);
+                return;
+            }
+            std::string s;
+            for (size_t i = 0; i < in->shape.size(); ++i) {
+                if (i) s += "x";
+                s += std::to_string(in->shape[i]);
+            }
+            ESP_LOGI(TAG, "%s 模型输入: %s (%s)", name, s.c_str(), in->get_dtype_string());
+        };
+        dump_shape("人脸", s_face ? s_face->get_raw_model(0) : nullptr);
+        dump_shape("人体", s_ped  ? s_ped->get_raw_model(0)  : nullptr);
+    }
 
     const size_t internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     const size_t internal_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);

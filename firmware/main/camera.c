@@ -875,6 +875,27 @@ bool camera_copy_raw(void *dst, size_t cap, size_t *len_out)
  * @param val   写入值; 读时忽略
  * @param out   读出值
  */
+/**
+ * @brief 无锁拷贝最近一帧 YUV422（供检测用，见 camera.h 的说明）
+ */
+bool camera_copy_yuv_nolock(void *dst, size_t cap, size_t *len_out)
+{
+    if (!s_started || dst == NULL || s_yuv_buf == NULL) {
+        return false;
+    }
+    size_t n = s_yuv_cap;
+    if (n == 0 || n > cap) {
+        return false;
+    }
+    /* 不加 s_frame_mutex：宁可容忍极小概率的撕裂帧，也不让检测排在编码后面等锁。
+     * 相机任务只会往这块缓冲写 YUYV，长度固定为 s_yuv_cap。 */
+    memcpy(dst, s_yuv_buf, n);
+    if (len_out) {
+        *len_out = n;
+    }
+    return true;
+}
+
 esp_err_t camera_reg_access(int bank, uint8_t reg, uint8_t val, bool write, uint8_t *out)
 {
     if (s_sensor == NULL) {
