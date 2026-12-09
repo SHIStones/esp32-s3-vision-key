@@ -45,6 +45,26 @@ menu "SerialLink Camera Demo"
             bool "640x480 (画面更大, 传感器这档只有 6fps)"
     endchoice
 
+    menu "指示灯 (原理图 P1)"
+
+        config CAM_LED_STATUS_GPIO
+            int "状态灯 GPIO (未连上热点闪烁 500ms / 连上常亮)"
+            range -1 48
+            default 5
+            help
+                原理图: IO5 -- R24 4.7k -- LED6 -- GND，标注"状态指示灯 500ms闪烁"。
+                设 -1 可彻底关闭（引脚改作他用时）。
+
+        config CAM_LED_TRIGGER_GPIO
+            int "触发灯 GPIO (命中触发后亮 150ms)"
+            range -1 48
+            default 6
+            help
+                原理图: IO6 -- R23 4.7k -- LED7 -- GND，标注"PWM输出 信号越强亮度越亮"。
+                本项目用它做"触发成功"的一次性闪烁指示；设 -1 关闭。
+
+    endmenu
+
     config CAM_JPEG_QUALITY
         int "JPEG 编码质量 (1-100)"
         range 1 100

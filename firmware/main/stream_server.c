@@ -34,6 +34,8 @@
 #include "config_store.h"
 #include "llmnr.h"
 #include "discovery.h"
+#include "log_ring.h"
+#include "status_led.h"
 
 static const char *TAG = "http";
 
@@ -543,7 +545,7 @@ static esp_err_t info_get(httpd_req_t *req)
     camera_stats_t st;
     camera_get_stats(&st);
 
-    char buf[448];
+    char buf[560];
     snprintf(buf, sizeof(buf),
              "{\"module\":\"ESP32-S3-WROOM-1-N16R8\",\"sensor\":\"OV2640\","
              "\"format\":\"JPEG\",\"width\":%d,\"height\":%d,"
@@ -551,7 +553,8 @@ static esp_err_t info_get(httpd_req_t *req)
              "\"frames\":%u,\"dropped\":%u,\"fps\":%.1f,\"last_len\":%u,"
              "\"enc_ms\":%.1f,\"rowfix_ms\":%.1f,\"encode\":%d,"
              "\"streaming\":%s,\"stream_frames\":%u,"
-             "\"uptime_s\":%u,\"free_heap\":%u,\"free_psram\":%u}",
+             "\"uptime_s\":%u,\"free_heap\":%u,\"free_psram\":%u,"
+             "\"led_status\":\"%s\",\"trig_flashes\":%u,\"log_seq\":%u}",
              st.width, st.height, s_ap_mode ? "AP" : "STA", s_ip_str,
              (unsigned)st.frames, (unsigned)st.dropped,
              (double)st.fps, (unsigned)st.last_len,
@@ -560,7 +563,9 @@ static esp_err_t info_get(httpd_req_t *req)
              s_stream_clients > 0 ? "true" : "false", (unsigned)s_stream_frames,
              (unsigned)(esp_timer_get_time() / 1000000),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             status_led_state_text(), (unsigned)status_led_trigger_count(),
+             (unsigned)log_ring_last_seq());
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -609,6 +614,40 @@ static esp_err_t config_get(httpd_req_t *req)
     return httpd_resp_send(req, buf, len);
 }
 
+/* GET /api/logs?since=<seq>：把最近日志按序号增量返回。
+ * 上位机没插串口时靠它拿到设备的打印（命中、分数、网络状态都在这），
+ * 600ms 轮询一次即可，不带 since 则返回环里现有的最后几十条。 */
+static esp_err_t logs_get(httpd_req_t *req)
+{
+    uint32_t since = 0;
+    char q[64];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        char v[16];
+        if (httpd_query_key_value(q, "since", v, sizeof(v)) == ESP_OK) {
+            since = (uint32_t)strtoul(v, NULL, 10);
+        }
+    }
+
+    const size_t cap = 4096;
+    char *buf = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        buf = malloc(cap);
+    }
+    if (buf == NULL) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    uint32_t last = since;
+    size_t len = log_ring_to_json(since, buf, cap, &last);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    const esp_err_t err = httpd_resp_send(req, buf, len);
+    free(buf);
+    return err;
+}
+
 /* ------------------------------ Wi-Fi 与 HTTP 启动 ------------------------------ */
 
 /* 把 ESP-IDF 的断开原因码翻译成人话，直接回答"密码对不对" */
@@ -645,6 +684,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         s_wifi_state = WIFI_ST_CONNECTING;
+        status_led_set_network_up(false);      /* 还没连上：状态灯闪烁 */
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *)data;
@@ -654,6 +694,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         }
         s_wifi_state = WIFI_ST_CONNECTING;
         s_rssi = 0;
+        status_led_set_network_up(false);      /* 掉线回到闪烁 */
         if (s_suppress_reconnect) {
             return;   /* 正在按新地址重连，别在这里又补一次 connect */
         }
@@ -666,6 +707,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         snprintf(s_ip_str, sizeof(s_ip_str), IPSTR, IP2STR(&e->ip_info.ip));
         s_wifi_state = WIFI_ST_CONNECTED;
         s_fail_reason[0] = '\0';
+        status_led_set_network_up(true);       /* 连上了：状态灯常亮 */
         ESP_LOGI(TAG, "已连接路由器, 板子 IP: %s", s_ip_str);
         if (s_got_ip) {
             xSemaphoreGive(s_got_ip);
@@ -895,6 +937,8 @@ static esp_err_t wifi_start(void)
     /* 回落: 自己开热点 */
     ESP_LOGW(TAG, "改用 AP 模式");
     ESP_RETURN_ON_ERROR(wifi_start_ap(), TAG, "启动 AP 失败");
+    /* 板子并没连上路由器，状态灯继续闪，用亮灭节奏提示"还没连 WiFi" */
+    ESP_LOGW(TAG, "未连上路由器：状态灯 IO%d 保持闪烁，连上后才会常亮", CONFIG_CAM_LED_STATUS_GPIO);
     discovery_start();      /* AP 模式下同样支持发现（连上板子热点即可） */
     return ESP_OK;
 }
@@ -998,6 +1042,9 @@ esp_err_t stream_server_start(void)
     cfg.backlog_conn     = 4;
     cfg.lru_purge_enable = true;
     cfg.keep_alive_enable = false;   /* 避免客户端留半死连接占满 socket */
+    /* 本工程一共注册 13 个接口，IDF 默认槽位只有 8 个，
+     * 不显式放大就会出现 ESP_ERR_HTTPD_HANDLERS_FULL（/api/logs 之后的全部注册失败） */
+    cfg.max_uri_handlers  = 16;
     cfg.recv_wait_timeout = 5;
     cfg.send_wait_timeout = 5;
 
@@ -1013,6 +1060,7 @@ esp_err_t stream_server_start(void)
         { .uri = "/snapshot",  .method = HTTP_GET, .handler = snapshot_get, .user_ctx = NULL },
         { .uri = "/api/info",  .method = HTTP_GET, .handler = info_get,     .user_ctx = NULL },
         { .uri = "/api/config", .method = HTTP_GET, .handler = config_get,  .user_ctx = NULL },
+        { .uri = "/api/logs",  .method = HTTP_GET, .handler = logs_get,    .user_ctx = NULL },
         { .uri = "/raw.yuv",   .method = HTTP_GET, .handler = raw_get,      .user_ctx = NULL },
         { .uri = "/api/testpat", .method = HTTP_GET, .handler = testpat_get, .user_ctx = NULL },
         { .uri = "/api/enctest", .method = HTTP_GET, .handler = enctest_get, .user_ctx = NULL },

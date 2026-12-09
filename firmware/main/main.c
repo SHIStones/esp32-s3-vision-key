@@ -28,6 +28,8 @@
 #include "serial_protocol.h"
 #include "ble_hid_kbd.h"
 #include "detect_task.h"
+#include "status_led.h"
+#include "log_ring.h"
 
 static const char *TAG = "main";
 
@@ -117,6 +119,11 @@ void app_main(void)
     ESP_LOGI(TAG, "==== SerialLink Camera (ESP32-S3-WROOM-1-N16R8 + OV2640) ====");
     ESP_LOGI(TAG, "IDF=%s  target=esp32s3  采集=%dx%d JPEG", esp_get_idf_version(), APP_CAM_W, APP_CAM_H);
     print_pin_map();
+
+    /* 日志钩子 + 指示灯：尽早起来，后面的启动日志才能被 /api/logs 抓到，
+     * 指示灯也能从"没连上"状态开始闪 */
+    log_ring_init();
+    status_led_init();
 
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {

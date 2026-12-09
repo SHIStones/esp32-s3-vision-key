@@ -57,3 +57,8 @@ CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
 
 # 模型推理性能优化
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+# --- HTTP 服务: 接口数量 (/, /stream, /snapshot, /api/info, /api/config, /api/logs,
+#     /raw.yuv, /api/testpat, /api/enctest, /api/pair, /api/reg, /api/rowfix, /api/enc)
+#     默认 8 个槽位不够, 少了后面的会注册失败 (ESP_ERR_HTTPD_HANDLERS_FULL)
+CONFIG_HTTPD_MAX_URI_HANDLERS=16
+CONFIG_HTTPD_STACK_SIZE=8192

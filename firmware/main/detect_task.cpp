@@ -29,6 +29,8 @@
 #include <list>
 #include <vector>
 
+#include "status_led.h"
+
 static const char *TAG = "detect_task";
 
 /* 为了让上位机看到"差一点"的真实分数，模型侧阈值压到这个显示下限，
@@ -312,6 +314,7 @@ static void detect_loop(void *arg)
                     s_last_trigger_tick = now;
                     s_armed = false;   /* 命中后解除武装，等目标离开再武装 */
                     fired = true;
+                    status_led_flash_trigger();   /* 触发灯闪一次，肉眼确认真的发出去了 */
                     /* 明确打印本次触发所依据的分数与阈值，便于核对"是否真的达标" */
                     ESP_LOGI(TAG, "命中触发: %s 得分 %.3f ≥ 阈值 %.2f",
                              kind, hit_score, hit_thr);
@@ -496,4 +499,5 @@ void detect_trigger_test(void)
         return;
     }
     ble_hid_kbd_send_preset(cfg.trigger);
+    status_led_flash_trigger();   /* 手动测试也闪一次，方便确认灯是好的 */
 }

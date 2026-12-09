@@ -812,6 +812,7 @@ void MainWindow::discoverDevices() {
     if (!m_connected) {
         logMessage(QStringLiteral("网络"), QStringLiteral("搜到设备，自动读取它的配置…"));
         fetchConfigOverNetwork();
+        startNetLog();      /* 顺便把设备日志接到日志框里 */
     }
 }
 
@@ -935,6 +936,11 @@ void MainWindow::setConnectedUi(bool connected) {
     m_testBtn->setEnabled(enabled);
     m_resetBtn->setEnabled(enabled);
     if (!connected && !netReady) clearStreamUrl();   /* 掉线且没有网络地址时，旧流地址不再可用 */
+    if (connected) {
+        stopNetLog();      /* 串口日志更完整，网络轮询让路 */
+    } else if (netReady) {
+        startNetLog();
+    }
 }
 
 /* ----------------------------- 协议收发 ----------------------------- */
@@ -1326,6 +1332,81 @@ void MainWindow::sendGet() {
     logMessage(QStringLiteral("error"),
                QStringLiteral("读取失败：既没连串口，也还没搜到设备。先点「搜索设备」或在「局域网地址」里填板子 IP"),
                QStringLiteral("#E11D48"));
+}
+
+/* ------------------- 网络日志：没接串口时拉 /api/logs ------------------- */
+
+void MainWindow::startNetLog() {
+    if (m_deviceIp.isEmpty() || m_connected) {
+        return;
+    }
+    if (!m_netLogTimer) {
+        m_netLogTimer = new QTimer(this);
+        m_netLogTimer->setInterval(600);
+        connect(m_netLogTimer, &QTimer::timeout, this, &MainWindow::pollNetLog);
+    }
+    if (m_netLogTimer->isActive()) {
+        return;
+    }
+    m_netLogTimer->start();
+    logMessage(QStringLiteral("网络"),
+               QStringLiteral("已开启网络日志：每 600ms 从 %1 拉取设备打印（串口连上后自动切回串口）")
+                   .arg(m_deviceIp),
+               QStringLiteral("#38BDF8"));
+    pollNetLog();      /* 先立刻拉一次，把最近的日志铺出来 */
+}
+
+void MainWindow::stopNetLog() {
+    if (m_netLogTimer && m_netLogTimer->isActive()) {
+        m_netLogTimer->stop();
+        logMessage(QStringLiteral("网络"), QStringLiteral("网络日志已停止（改用串口日志）"),
+                   QStringLiteral("#64748B"));
+    }
+}
+
+void MainWindow::pollNetLog() {
+    if (m_logPolling || m_deviceIp.isEmpty()) {
+        return;
+    }
+    if (!m_logNam) m_logNam = new QNetworkAccessManager(this);
+    m_logPolling = true;
+
+    const QUrl url(QStringLiteral("http://%1/api/logs?since=%2").arg(m_deviceIp).arg(m_logSeq));
+    QNetworkRequest req(url);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+    req.setTransferTimeout(2500);
+#endif
+    QNetworkReply *reply = m_logNam->get(req);
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        m_logPolling = false;
+        if (reply->error() != QNetworkReply::NoError) {
+            /* 设备离线/固件太老（没有 /api/logs）：停掉轮询，别每 600ms 刷一条错 */
+            static int s_fail = 0;
+            if (++s_fail >= 3) {
+                s_fail = 0;
+                if (m_netLogTimer) m_netLogTimer->stop();
+                logMessage(QStringLiteral("error"),
+                           QStringLiteral("网络日志已停止：%1（固件需 0.9.0 及以上才有 /api/logs）")
+                               .arg(reply->errorString()),
+                           QStringLiteral("#E11D48"));
+            }
+            return;
+        }
+        const QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
+        const QJsonArray lines = obj.value(QStringLiteral("lines")).toArray();
+        for (const QJsonValue &v : lines) {
+            const QString t = v.toObject().value(QStringLiteral("t")).toString();
+            if (!t.isEmpty()) {
+                logMessage(QStringLiteral("设备"), t, QStringLiteral("#94A3B8"));
+            }
+        }
+        const quint32 last = quint32(obj.value(QStringLiteral("last")).toDouble(0));
+        if (last >= m_logSeq) {
+            m_logSeq = last;
+        }
+    });
 }
 
 /* 局域网只读读配置：GET http://<ip>/api/config，字段与串口 get 回复的 config 子对象一致 */

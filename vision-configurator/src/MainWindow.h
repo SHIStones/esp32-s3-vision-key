@@ -12,6 +12,7 @@
 #include <QDoubleSpinBox>
 #include <QNetworkAccessManager>
 #include <QPointer>
+#include <QTimer>
 #include <QGroupBox>
 #include <QLabel>
 #include <QPlainTextEdit>
@@ -75,6 +76,11 @@ private:
     /* 网络只读通道：没接串口、但已用「搜索设备」找到板子时，走 HTTP /api/config 读配置 */
     void fetchConfigOverNetwork();
     void applyNetStatus(const QJsonObject &obj);
+
+    /* 网络日志通道：没接串口时定时拉 /api/logs，把设备打印显示在日志框里 */
+    void startNetLog();
+    void stopNetLog();
+    void pollNetLog();
 
     // 控件
     QComboBox   *m_portCombo    = nullptr;
@@ -160,6 +166,12 @@ private:
     QNetworkAccessManager *m_nam   = nullptr;
     QString            m_deviceIp;        /* 「搜索设备」得到/手动填的板子 IP */
     bool               m_busyNetGet = false;
+
+    /* 网络日志（/api/logs 轮询） */
+    QTimer            *m_netLogTimer = nullptr;
+    QNetworkAccessManager *m_logNam  = nullptr;
+    quint32            m_logSeq = 0;        /* 日志已经显示到哪一条 */
+    bool               m_logPolling = false;
 
     // 状态日志节流用
     bool   m_lastPass        = false;

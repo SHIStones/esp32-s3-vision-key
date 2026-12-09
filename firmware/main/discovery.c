@@ -18,7 +18,7 @@ static const char *TAG = "discovery";
 
 #define DISC_PORT   8099
 #define DISC_MAGIC  "VISION"     /* 前 6 字节匹配即认为是发现请求 */
-#define FW_VERSION  "0.8.0"
+#define FW_VERSION  "0.9.0"
 
 static void discovery_task(void *arg)
 {
