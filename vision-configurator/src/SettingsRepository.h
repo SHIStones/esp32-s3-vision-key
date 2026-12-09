@@ -15,4 +15,8 @@ public:
 
     int lastBaud() const;
     void saveBaud(int baudRate) const;
+
+    /* 上次发现的板子 IP：下次启动不用先搜索也能直接点「读取配置」 */
+    QString lastIp() const;
+    void saveIp(const QString &ip) const;
 };

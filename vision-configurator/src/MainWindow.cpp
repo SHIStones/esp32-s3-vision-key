@@ -17,6 +17,8 @@
 #include <QJsonParseError>
 #include <QLineEdit>
 #include <QNetworkInterface>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QScrollArea>
 #include <QSerialPortInfo>
 #include <QSet>
@@ -57,6 +59,13 @@ MainWindow::MainWindow(QWidget *parent) : QWidget(parent) {
     if (baudIdx >= 0) m_baudCombo->setCurrentIndex(baudIdx);
 
     m_thread.start();
+
+    /* 记住上次搜到的板子：这次开机没接串口也能直接点「读取配置」（网络只读） */
+    m_deviceIp = m_settings.lastIp();
+    if (!m_deviceIp.isEmpty() && m_discoverLabel) {
+        m_discoverLabel->setText(QStringLiteral("上次的设备：%1（可直接读取配置，IP 变了请重新搜索）").arg(m_deviceIp));
+    }
+    setConnectedUi(false);
 }
 
 MainWindow::~MainWindow() {
@@ -778,6 +787,12 @@ void MainWindow::discoverDevices() {
     if (m_netIpEdit->text().trimmed().isEmpty()) m_netIpEdit->setText(ip);
     updateStreamUrl(pageUrl, QStringLiteral("http://%1/stream").arg(ip),
                     isAp ? QStringLiteral("AP") : QStringLiteral("STA"), ip, hostUrl);
+    m_pageUrl = pageUrl;
+
+    /* 记住这台设备：没接串口时，「读取配置」「应用配置提示」都按网络通道走 */
+    m_deviceIp = ip;
+    m_settings.saveIp(ip);
+    setConnectedUi(m_connected);
 
     m_discoverLabel->setText(QStringLiteral("已找到：%1").arg(describe(chosen)));
     logMessage(QStringLiteral("网络"),
@@ -791,6 +806,12 @@ void MainWindow::discoverDevices() {
         logMessage(QStringLiteral("网络"),
                    QStringLiteral("板子现在是热点模式，电脑需要先连上它开的热点才能打开上面地址"),
                    QStringLiteral("#F59E0B"));
+    }
+
+    /* 搜到就顺手把配置读回来，省一次点击（没接串口时唯一能读到参数的途径） */
+    if (!m_connected) {
+        logMessage(QStringLiteral("网络"), QStringLiteral("搜到设备，自动读取它的配置…"));
+        fetchConfigOverNetwork();
     }
 }
 
@@ -901,11 +922,19 @@ void MainWindow::setConnectedUi(bool connected) {
     m_baudCombo->setEnabled(!connected);
     m_refreshBtn->setEnabled(!connected);
     const bool enabled = connected;
-    m_getBtn->setEnabled(enabled);
+    /* 没接串口但已经搜到设备时，「读取配置」走 HTTP 也能用（只读） */
+    const bool netReady = !m_deviceIp.isEmpty();
+    m_getBtn->setEnabled(enabled || netReady);
+    m_getBtn->setToolTip(connected
+                             ? QStringLiteral("通过串口读取设备全部配置")
+                             : (netReady ? QStringLiteral("通过局域网 http://%1/api/config 读取（只读）").arg(m_deviceIp)
+                                         : QStringLiteral("先点「搜索设备」或接上串口")));
     m_setBtn->setEnabled(enabled);
+    m_setBtn->setToolTip(connected ? QStringLiteral("把界面上的配置写入设备并保存到 NVS")
+                                   : QStringLiteral("写配置需要串口连接（局域网接口目前只读）"));
     m_testBtn->setEnabled(enabled);
     m_resetBtn->setEnabled(enabled);
-    if (!connected) clearStreamUrl();   /* 掉线后旧的流地址不再可用，避免误点 */
+    if (!connected && !netReady) clearStreamUrl();   /* 掉线且没有网络地址时，旧流地址不再可用 */
 }
 
 /* ----------------------------- 协议收发 ----------------------------- */
@@ -1274,12 +1303,165 @@ VisionConfig MainWindow::collectConfig() const {
 }
 
 void MainWindow::sendGet() {
-    if (!m_connected) return;
-    m_worker->sendLine(QStringLiteral("{\"cmd\":\"get\"}"));
+    /* 串口优先：能拿到 status（堆、运行时长、蓝牙）等网络接口没有的实时项 */
+    if (m_connected) {
+        m_worker->sendLine(QStringLiteral("{\"cmd\":\"get\"}"));
+        return;
+    }
+    if (!m_deviceIp.isEmpty()) {
+        fetchConfigOverNetwork();
+        return;
+    }
+    /* 用户可能直接在「局域网地址」里手填了 IP */
+    if (m_netIpEdit) {
+        const QString manual = m_netIpEdit->text().trimmed();
+        if (!manual.isEmpty()) {
+            m_deviceIp = manual;
+            m_settings.saveIp(manual);
+            setConnectedUi(m_connected);
+            fetchConfigOverNetwork();
+            return;
+        }
+    }
+    logMessage(QStringLiteral("error"),
+               QStringLiteral("读取失败：既没连串口，也还没搜到设备。先点「搜索设备」或在「局域网地址」里填板子 IP"),
+               QStringLiteral("#E11D48"));
+}
+
+/* 局域网只读读配置：GET http://<ip>/api/config，字段与串口 get 回复的 config 子对象一致 */
+void MainWindow::fetchConfigOverNetwork() {
+    if (m_deviceIp.isEmpty()) return;
+    if (m_busyNetGet) {
+        logMessage(QStringLiteral("网络"), QStringLiteral("上一次网络读取还没结束，稍等一下"));
+        return;
+    }
+    if (!m_nam) m_nam = new QNetworkAccessManager(this);
+
+    QNetworkRequest req(QUrl(QStringLiteral("http://%1/api/config").arg(m_deviceIp)));
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+    req.setTransferTimeout(3000);
+#endif
+    QNetworkReply *reply = m_nam->get(req);
+    m_busyNetGet = true;
+    m_getBtn->setEnabled(false);
+    logMessage(QStringLiteral("网络"),
+               QStringLiteral("正在通过网络读取配置：%1").arg(req.url().toString()));
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        m_busyNetGet = false;
+        setConnectedUi(m_connected);                 /* 恢复「读取配置」可用状态 */
+        if (reply->error() != QNetworkReply::NoError) {
+            logMessage(QStringLiteral("error"),
+                       QStringLiteral("网络读取失败：%1（板子要在线且和电脑在同一局域网；写配置仍需串口）")
+                           .arg(reply->errorString()),
+                       QStringLiteral("#E11D48"));
+            return;
+        }
+        const QByteArray data = reply->readAll();
+        QJsonParseError err;
+        const QJsonObject obj = QJsonDocument::fromJson(data, &err).object();
+        if (err.error != QJsonParseError::NoError || obj.isEmpty()) {
+            /* 老固件没有 /api/config，可能返回 404 页面 */
+            logMessage(QStringLiteral("error"),
+                       QStringLiteral("网络读取失败：设备没有返回配置（固件需 0.7.0 及以上，请在设备页确认 /api/config 可访问）"),
+                       QStringLiteral("#E11D48"));
+            return;
+        }
+        applyNetStatus(obj);
+        fillConfig(obj);
+        logMessage(QStringLiteral("reply"),
+                   QStringLiteral("get（网络）→ ok 读取到 %1 项配置").arg(obj.size()),
+                   QStringLiteral("#047857"));
+        logMessage(QStringLiteral("网络"),
+                   QStringLiteral("网络读取成功：只读；写配置（应用配置）需要串口连接"),
+                   QStringLiteral("#22C55E"));
+        if (obj.value(QStringLiteral("ap_has_password")).toBool(false)) {
+            logMessage(QStringLiteral("网络"),
+                       QStringLiteral("热点已设密码：密码明文不经过局域网返回（安全考虑），要核对请用串口读取"),
+                       QStringLiteral("#F59E0B"));
+        }
+    });
+}
+
+/* 只有网络时也能把「设备状态」里的网络/IP/域名/信号刷新出来；
+ * 蓝牙、堆、运行时长属于串口 status 专有，这里不动，避免显示成假的 0 */
+void MainWindow::applyNetStatus(const QJsonObject &obj) {
+    auto styleBadge = [](QLabel *b, const QString &state, const QString &text, const QString &tip) {
+        if (!b) return;
+        b->setText(text);
+        b->setProperty("state", state);
+        b->setToolTip(tip);
+        b->style()->unpolish(b);
+        b->style()->polish(b);
+    };
+
+    const QString ip = obj.value(QStringLiteral("ip")).toString(m_deviceIp);
+    const QString host = obj.value(QStringLiteral("host")).toString();
+    const QString ssid = obj.value(QStringLiteral("ssid")).toString();
+    const int rssi = obj.value(QStringLiteral("rssi")).toInt(0);
+    const bool dhcp = obj.value(QStringLiteral("net_dhcp")).toBool(true);
+    const bool isAp = obj.value(QStringLiteral("mode")).toString().compare(QStringLiteral("AP"), Qt::CaseInsensitive) == 0;
+    const QString hostUrl = host.isEmpty() ? QString() : QStringLiteral("http://%1.local/").arg(host);
+
+    const QString pageUrl = obj.value(QStringLiteral("page_url")).toString(
+        QStringLiteral("http://%1/").arg(ip));
+    const QString mjpegUrl = obj.value(QStringLiteral("mjpeg_url")).toString(
+        QStringLiteral("http://%1/stream").arg(ip));
+    updateStreamUrl(pageUrl, mjpegUrl, isAp ? QStringLiteral("AP") : QStringLiteral("STA"), ip, hostUrl);
+
+    if (isAp || ssid.isEmpty()) {
+        styleBadge(m_netBadge, QStringLiteral("warn"), QStringLiteral("网络: 热点模式"),
+                   QStringLiteral("板子在自己开热点（或没连上路由器），电脑直连它的热点即可访问"));
+    } else {
+        styleBadge(m_netBadge, QStringLiteral("on"), QStringLiteral("网络: 已连上 WiFi"),
+                   QStringLiteral("已连上 %1（配置经局域网读取）").arg(ssid));
+    }
+    styleBadge(m_ipBadge, QStringLiteral("on"), QStringLiteral("IP: %1").arg(ip), ip);
+    styleBadge(m_rssiBadge, rssi != 0 ? QStringLiteral("on") : QStringLiteral("off"),
+               rssi != 0 ? QStringLiteral("信号: %1 dBm").arg(rssi) : QStringLiteral("信号: —"),
+               QString());
+    if (host.isEmpty()) {
+        styleBadge(m_hostBadge, QStringLiteral("off"), QStringLiteral("域名: —（未设置）"),
+                   QStringLiteral("在「局域网地址」里填一个域名并应用后即可用域名访问"));
+    } else {
+        styleBadge(m_hostBadge, QStringLiteral("on"),
+                   QStringLiteral("域名: http://%1.local/　%2")
+                       .arg(host, dhcp ? QStringLiteral("(自动获取 IP)") : QStringLiteral("(固定 IP)")),
+                   QStringLiteral("域名不随 IP 变化，浏览器/手机都能直接用这个地址打开画面"));
+    }
+
+    /* 堆、PSRAM、运行时长只在串口 status 里上报；网络读取拿不到，
+     * 明确标成"—（需串口）"，别让人误以为设备内存耗尽了 */
+    const QString serialOnly = QStringLiteral("—（需串口）");
+    auto markSerialOnly = [&styleBadge, &serialOnly](QLabel *b, const QString &label) {
+        if (!b) return;
+        styleBadge(b, QStringLiteral("off"), label + QStringLiteral(": ") + serialOnly,
+                   QStringLiteral("该数值由串口状态心跳上报，局域网接口不提供"));
+    };
+    markSerialOnly(m_heapBadge, QStringLiteral("空闲堆"));
+    markSerialOnly(m_psramBadge, QStringLiteral("空闲 PSRAM"));
+    markSerialOnly(m_uptimeBadge, QStringLiteral("运行"));
+
+    if (m_apPassEdit) {
+        m_apPassEdit->setToolTip(QStringLiteral("热点密码明文只走串口；局域网接口只报\"是否已设密码\""));
+        if (m_apPassEdit->text().isEmpty()) {
+            m_apPassEdit->setPlaceholderText(obj.value(QStringLiteral("ap_has_password")).toBool(false)
+                                                 ? QStringLiteral("已设密码（明文需串口读取）")
+                                                 : QStringLiteral("当前无密码"));
+        }
+    }
 }
 
 void MainWindow::sendSet() {
-    if (!m_connected) return;
+    if (!m_connected) {
+        logMessage(QStringLiteral("error"),
+                   QStringLiteral("写配置需要串口连接：局域网接口目前只读（可读取全部参数），"
+                                  "插上 USB 后点「连接」再应用"),
+                   QStringLiteral("#E11D48"));
+        return;
+    }
     const VisionConfig c = collectConfig();
     QJsonObject root;
     root.insert(QStringLiteral("cmd"), QStringLiteral("set"));

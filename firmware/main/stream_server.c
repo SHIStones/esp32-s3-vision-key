@@ -580,7 +580,8 @@ static esp_err_t config_get(httpd_req_t *req)
         "\"detect_enable\":%s,\"face_enable\":%s,\"person_enable\":%s,"
         "\"threshold\":%.2f,\"face_threshold\":%.2f,\"person_threshold\":%.2f,"
         "\"period_ms\":%u,\"cooldown_ms\":%u,\"log_ms\":%u,\"confirm_count\":%u,"
-        "\"ble_enable\":%s,\"trigger\":\"%s\",\"custom_text\":\"%s\","
+        "\"ble_enable\":%s,\"trigger\":\"%s\",\"custom_mod\":%u,\"custom_key\":%u,"
+        "\"custom_text\":\"%s\","
         "\"ap_ssid\":\"%s\",\"ap_has_password\":%s,"
         "\"net_dhcp\":%s,\"net_ip\":\"%s\",\"net_mask\":\"%s\",\"net_gw\":\"%s\","
         "\"net_dns\":\"%s\",\"mdns_host\":\"%s\","
@@ -594,7 +595,8 @@ static esp_err_t config_get(httpd_req_t *req)
         (double)c.threshold, (double)c.face_threshold, (double)c.person_threshold,
         (unsigned)c.period_ms, (unsigned)c.cooldown_ms, (unsigned)c.log_ms,
         (unsigned)c.confirm_count,
-        c.ble_enable ? "true" : "false", c.trigger, c.custom_text,
+        c.ble_enable ? "true" : "false", c.trigger,
+        (unsigned)c.custom_mod, (unsigned)c.custom_key, c.custom_text,
         c.ap_ssid, c.ap_password[0] ? "true" : "false",
         c.net_dhcp ? "true" : "false", c.net_ip, c.net_mask, c.net_gw,
         c.net_dns, c.mdns_host,

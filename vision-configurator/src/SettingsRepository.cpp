@@ -5,6 +5,7 @@
 namespace {
 constexpr const char *kKeyPort = "serial/port";
 constexpr const char *kKeyBaud = "serial/baud";
+constexpr const char *kKeyIp   = "net/lastIp";
 }
 
 QString SettingsRepository::lastPort() const {
@@ -25,4 +26,14 @@ int SettingsRepository::lastBaud() const {
 void SettingsRepository::saveBaud(int baudRate) const {
     QSettings s;
     s.setValue(kKeyBaud, baudRate);
+}
+
+QString SettingsRepository::lastIp() const {
+    QSettings s;
+    return s.value(kKeyIp, QString()).toString();
+}
+
+void SettingsRepository::saveIp(const QString &ip) const {
+    QSettings s;
+    s.setValue(kKeyIp, ip);
 }

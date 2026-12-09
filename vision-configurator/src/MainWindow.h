@@ -10,6 +10,8 @@
 #include <QComboBox>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
+#include <QNetworkAccessManager>
+#include <QPointer>
 #include <QGroupBox>
 #include <QLabel>
 #include <QPlainTextEdit>
@@ -69,6 +71,10 @@ private:
     void setBadge(QLabel *badge, bool on, const QString &text);
     void logMessage(const QString &category, const QString &text, const QString &color = QStringLiteral("#E2E8F0"));
     void setConnectedUi(bool connected);
+
+    /* 网络只读通道：没接串口、但已用「搜索设备」找到板子时，走 HTTP /api/config 读配置 */
+    void fetchConfigOverNetwork();
+    void applyNetStatus(const QJsonObject &obj);
 
     // 控件
     QComboBox   *m_portCombo    = nullptr;
@@ -149,6 +155,11 @@ private:
     SerialWorker     *m_worker  = nullptr;
     SettingsRepository m_settings;
     bool              m_connected = false;
+
+    /* 网络（只读）通道 */
+    QNetworkAccessManager *m_nam   = nullptr;
+    QString            m_deviceIp;        /* 「搜索设备」得到/手动填的板子 IP */
+    bool               m_busyNetGet = false;
 
     // 状态日志节流用
     bool   m_lastPass        = false;

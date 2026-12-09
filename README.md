@@ -521,7 +521,7 @@ powershell -ExecutionPolicy Bypass -File package.ps1
  "detect_enable":true,"face_enable":true,"person_enable":true,
  "threshold":0.60,"face_threshold":0.60,"person_threshold":0.68,
  "period_ms":50,"cooldown_ms":1000,"log_ms":500,"confirm_count":1,
- "ble_enable":true,"trigger":"win_d","custom_text":"Hi 2026!",
+ "ble_enable":true,"trigger":"win_d","custom_mod":8,"custom_key":7,"custom_text":"Hi 2026!",
  "ap_ssid":"2901","ap_has_password":true,
  "net_dhcp":false,"net_ip":"192.168.124.50","net_mask":"255.255.255.0",
  "net_gw":"192.168.124.1","net_dns":"223.5.5.5","mdns_host":"esp32cam",
@@ -531,3 +531,19 @@ powershell -ExecutionPolicy Bypass -File package.ps1
 ```
 
 配合 `GET /api/info`（帧率、丢帧、堆占用）就能在别的机器上做只读巡检，不需要装上位机。
+
+### 10.7 上位机「读取配置」也走网络（0.8.0 起）
+
+0.7.0 的「读取配置」只走串口，没插 USB 时按钮是灰的，搜到设备也读不出参数。0.8.0 改成双通道：
+
+- **接了串口** → 还是发 `{"cmd":"get"}`，能额外拿到 `status`（空闲堆、PSRAM、运行时长、蓝牙状态）。
+- **只有网络**（先用「搜索设备」找到，或在「局域网地址」里手填 IP）→ 发 `GET http://<ip>/api/config`，
+  把返回的 JSON 直接回填界面：阈值、周期、冷却、日志频率、确认次数、动作、自定义快捷键/文本、
+  热点名称、地址方式与固定 IP/掩码/网关/DNS、域名，共 32 项。
+- 搜到设备后**自动读一次**，不用再点；按钮的 tooltip 会显示这次走的是串口还是网络。
+- 设备状态里的网络/IP/域名/信号也会按网络返回值刷新；`空闲堆 / PSRAM / 运行时长` 明确标注
+  `—（需串口）`，不会显示成假的 0。
+- 边界：**写配置仍然只能走串口**（局域网接口是只读的），`应用配置` 按钮在未连接串口时不可用，
+  点击会提示原因。热点密码明文同样只走串口，网络读取只给「已设密码」。
+- 上次搜到的 IP 记在 QSettings（`net/lastIp`），下次开软件没搜索也能直接点「读取配置」；
+  板子 IP 变了就重新搜一次。
