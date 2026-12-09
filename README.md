@@ -442,3 +442,52 @@ powershell -ExecutionPolicy Bypass -File package.ps1
 `.github/workflows/build-vision-configurator.yml` 在 Windows runner 上安装 Qt 5.15.2
 (MSVC2019 x64)，qmake/nmake 编译上位机，`windeployqt` 收集依赖后把绿色包作为 artifact 上传。
 固件依赖 ESP-IDF v6.1 与本机硬件，不在云端 CI 内编译。
+
+## 十、固定地址与域名访问（0.6.0 起）
+
+### 10.1 为什么重启后"变慢"
+
+复位重启本身不会降频，慢的原因是**配置被记住了**：NVS 里 `person_enable=true` 时，人体模型每次
+推理约 320~350 ms（人脸只要 75~85 ms），于是检测频率掉到 2.1~2.3 Hz，采集跟着掉到 14~18 fps。
+0.6.0 加了**动检门控**：32×24 亮度格做背景模型（`s_prev = (prev*7 + v)/8`），只有画面出现明显变化
+（≥55 格或均值 ≥12，保持 2 s）才跑人体模型。实测静止时 `检测 4.0~7.5 Hz / 采集 18~21 fps`，
+有人走动时回到 `2.3 Hz / 15~19 fps`——算力用在真正有人的时候。
+
+### 10.2 固定 IP（断电重启不变）
+
+串口命令（也可在上位机"局域网地址"分组里改完点"应用配置"）：
+
+```json
+{"cmd":"set","net_dhcp":false,"net_ip":"192.168.124.50","net_mask":"255.255.255.0",
+ "net_gw":"192.168.124.1","net_dns":"223.5.5.5","mdns_host":"esp32cam"}
+```
+
+板子收到后立即 `esp_wifi_stop → 重设 netif 地址 → esp_wifi_start`，日志会打印
+`地址方式: 静态 192.168.124.50 / 255.255.255.0，网关 192.168.124.1（断电重启也不会变）`。
+校验规则：IP 必须与网关同网段、不能等于网关、不能以 `.0`/`.255` 结尾；DNS 可留空。
+填错导致连不上时，用串口发 `{"cmd":"set","net_dhcp":true}` 回到自动获取。
+
+### 10.3 域名（mDNS + LLMNR）
+
+- mDNS：`http://esp32cam.local/`，主机名可配（`mdns_host`，只允许字母数字和 `-`）。
+- LLMNR：固件在 UDP 5355 上做了最小应答器（只回 A 记录），给"只发单段主机名"的 Windows 系统解析器用，
+  `http://esp32cam/` 也能打开。
+
+受限于网络环境，域名解析有两种典型情况：
+
+| 场景 | 结果 |
+| --- | --- |
+| 手机、没装代理/虚拟网卡的电脑 | `esp32cam.local` 直接可开 |
+| 装了代理 TUN（如 singbox）或 AP 丢弃组播 | 组播查询发不到板子，系统解析失败 |
+
+后一种情况在 hosts 里加一行即可（管理员权限，改完 `ipconfig /flushdns`）：
+
+```
+192.168.124.50	esp32cam esp32cam.local
+```
+
+### 10.4 串口新增字段
+
+`{"cmd":"get"}` 的 `config` 增加 `net_dhcp / net_ip / net_mask / net_gw / net_dns / mdns_host`；
+`status` 增加 `host / page_host_url / mjpeg_host_url / net_dhcp`，原有 `ip / page_url / mjpeg_url` 保留，
+老版本上位机仍可用。

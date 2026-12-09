@@ -36,6 +36,67 @@ static void cfg_set_defaults(app_config_t *c)
     c->ap_ssid[sizeof(c->ap_ssid) - 1] = '\0';
     strncpy(c->ap_password, CONFIG_CAM_WIFI_PASSWORD, sizeof(c->ap_password) - 1);
     c->ap_password[sizeof(c->ap_password) - 1] = '\0';
+    /* 默认走 DHCP；静态地址只是"关掉 DHCP 后"的预填值，换成自己局域网的网段即可 */
+    c->net_dhcp = true;
+    snprintf(c->net_ip,   sizeof(c->net_ip),   "%s", "192.168.1.50");
+    snprintf(c->net_mask, sizeof(c->net_mask), "%s", "255.255.255.0");
+    snprintf(c->net_gw,   sizeof(c->net_gw),   "%s", "192.168.1.1");
+    snprintf(c->net_dns,  sizeof(c->net_dns),  "%s", "223.5.5.5");
+    snprintf(c->mdns_host, sizeof(c->mdns_host), "%s", "esp32cam");
+}
+
+/* 点分十进制 IPv4 校验（顺带拒绝越界和空串） */
+static bool ip4_valid(const char *s)
+{
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    int part = 0, digits = 0, val = 0, dots = 0;
+    for (const char *p = s; ; ++p) {
+        if (*p >= '0' && *p <= '9') {
+            val = val * 10 + (*p - '0');
+            if (++digits > 3 || val > 255) {
+                return false;
+            }
+        } else if (*p == '.' || *p == '\0') {
+            if (digits == 0) {
+                return false;
+            }
+            part++;
+            digits = 0;
+            val = 0;
+            if (*p == '\0') {
+                break;
+            }
+            if (++dots > 3) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return part == 4;
+}
+
+/* mDNS 主机名：只允许字母数字和连字符，1~32 字节 */
+static bool host_valid(const char *s)
+{
+    if (!s) {
+        return false;
+    }
+    const size_t n = strlen(s);
+    if (n < 1 || n > 32) {
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const char c = s[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool config_trigger_valid(const char *t)
@@ -91,6 +152,25 @@ static void nvs_load(nvs_handle_t h, app_config_t *c)
         strncpy(c->ap_password, CONFIG_CAM_WIFI_PASSWORD, sizeof(c->ap_password) - 1);
         c->ap_password[sizeof(c->ap_password) - 1] = '\0';
     }
+    if (nvs_get_u8(h, "net_dhcp", &b) == ESP_OK) c->net_dhcp = b;
+    char buf[33];
+    size_t blen;
+#define LOAD_STR(key, dst)                                     \
+    do {                                                       \
+        blen = sizeof(buf);                                    \
+        if (nvs_get_str(h, key, buf, &blen) == ESP_OK) {        \
+            size_t n = strlen(buf);                             \
+            if (n >= sizeof(dst)) n = sizeof(dst) - 1;          \
+            memcpy(dst, buf, n);                                \
+            dst[n] = '\0';                                      \
+        }                                                      \
+    } while (0)
+    LOAD_STR("net_ip",   c->net_ip);
+    LOAD_STR("net_mask", c->net_mask);
+    LOAD_STR("net_gw",   c->net_gw);
+    LOAD_STR("net_dns",  c->net_dns);
+    LOAD_STR("mdns_host", c->mdns_host);
+#undef LOAD_STR
 }
 
 static void nvs_save(nvs_handle_t h, const app_config_t *c)
@@ -107,6 +187,12 @@ static void nvs_save(nvs_handle_t h, const app_config_t *c)
     nvs_set_u8 (h, "confirm_cnt",   c->confirm_count);
     nvs_set_str(h, "ap_ssid",       c->ap_ssid);
     nvs_set_str(h, "ap_pass",       c->ap_password);
+    nvs_set_u8 (h, "net_dhcp",      c->net_dhcp);
+    nvs_set_str(h, "net_ip",        c->net_ip);
+    nvs_set_str(h, "net_mask",      c->net_mask);
+    nvs_set_str(h, "net_gw",        c->net_gw);
+    nvs_set_str(h, "net_dns",       c->net_dns);
+    nvs_set_str(h, "mdns_host",     c->mdns_host);
     nvs_set_u8 (h, "ble_enable",    c->ble_enable);
     nvs_set_u8 (h, "custom_mod",    c->custom_mod);
     nvs_set_u8 (h, "custom_key",    c->custom_key);
@@ -215,6 +301,46 @@ bool config_store_apply(const app_config_t *new_cfg, const char **err_msg)
     }
     if (!config_trigger_valid(cand.trigger)) {
         reason = "invalid trigger preset";
+        if (err_msg) *err_msg = reason;
+        return false;
+    }
+    /* 网络地址：DHCP 模式下不校验静态字段（可能是占位值），只校验域名 */
+    if (!host_valid(cand.mdns_host)) {
+        reason = "mdns_host must be 1..32 chars of [a-z0-9-]";
+        if (err_msg) *err_msg = reason;
+        return false;
+    }
+    if (!cand.net_dhcp) {
+        if (!ip4_valid(cand.net_ip)) {
+            reason = "net_ip must be a valid IPv4 address";
+            if (err_msg) *err_msg = reason;
+            return false;
+        }
+        if (!ip4_valid(cand.net_mask)) {
+            reason = "net_mask must be a valid IPv4 address";
+            if (err_msg) *err_msg = reason;
+            return false;
+        }
+        if (!ip4_valid(cand.net_gw)) {
+            reason = "net_gw must be a valid IPv4 address";
+            if (err_msg) *err_msg = reason;
+            return false;
+        }
+        /* 静态地址不能和网关撞、也不能落在 0/255 的广播位上 */
+        if (strcmp(cand.net_ip, cand.net_gw) == 0) {
+            reason = "net_ip must differ from net_gw";
+            if (err_msg) *err_msg = reason;
+            return false;
+        }
+        const char *last = strrchr(cand.net_ip, '.');
+        if (last && (strcmp(last, ".0") == 0 || strcmp(last, ".255") == 0)) {
+            reason = "net_ip must not end with .0 or .255";
+            if (err_msg) *err_msg = reason;
+            return false;
+        }
+    }
+    if (cand.net_dns[0] != '\0' && !ip4_valid(cand.net_dns)) {
+        reason = "net_dns must be empty or a valid IPv4 address";
         if (err_msg) *err_msg = reason;
         return false;
     }

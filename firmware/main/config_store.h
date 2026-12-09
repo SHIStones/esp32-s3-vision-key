@@ -39,6 +39,14 @@ typedef struct {
     char     custom_text[64]; /* 自定义输出内容：逐字符敲出（ASCII 可打印字符） */
     char     ap_ssid[33];     /* 回落 AP 模式的热点名称（1~32 字节） */
     char     ap_password[65]; /* 热点密码：空=开放网络，否则 8~63 字节 */
+    /* 局域网寻址：默认 DHCP，路由器换了租约时 IP 会变；
+     * 想"地址永远不变"就关掉 DHCP 填静态地址，或者直接用域名 http://<mdns_host>.local/ */
+    bool     net_dhcp;        /* true=自动获取；false=用下面的静态地址 */
+    char     net_ip[16];      /* 静态 IP，如 192.168.124.50 */
+    char     net_mask[16];    /* 子网掩码，如 255.255.255.0 */
+    char     net_gw[16];      /* 网关 */
+    char     net_dns[16];     /* DNS（可留空） */
+    char     mdns_host[33];   /* mDNS 主机名前缀：http://<mdns_host>.local/ */
 } app_config_t;
 
 /** 上电加载：NVS 读取，缺键补默认。返回 ESP_OK / 错误码。 */

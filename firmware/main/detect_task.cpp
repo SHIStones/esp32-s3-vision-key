@@ -70,6 +70,71 @@ static void copy_box(int dst[4], const std::vector<int> &src)
     for (int i = 0; i < 4; ++i) dst[i] = (src.size() == 4) ? src[i] : 0;
 }
 
+/* ---- 帧差动检（门控） ----
+ * 现场现象：设备刚跑起来时很快，重启后又"变慢"——其实是人体检测恢复了，
+ * 340ms/次 的推理常驻，既拖慢检测频率，也抢编码的 CPU 让网页掉帧。
+ *
+ * 做法：把当前帧稀疏采样成 32x24 的亮度格（768 次读，耗时 <2ms），与上一帧比；
+ * 变化格数或整体平均差值超阈值即判"画面有动静"，并保持 MOTION_HOLD_MS，
+ * 避免人慢走/停顿时门控反复开关。只有"有动静"时才允许跑人体推理，
+ * 没人时这条链路只剩人脸 7.4Hz + 采集 20fps。 */
+static constexpr int      MOTION_GW        = 32;
+static constexpr int      MOTION_GH        = 24;
+static constexpr uint32_t MOTION_HOLD_MS   = 2000;
+static constexpr int      MOTION_CELL_DIFF = 26;  /* 单格与背景亮度差超过它算"这一格变了" */
+static constexpr int      MOTION_CHANGED_MIN = 55;/* 至少 55/768 格变化（约 7% 画面）才有动静 */
+static constexpr int      MOTION_AVG_MIN   = 12;  /* 或者整体平均差值 ≥12 也算（噪声实测 5~7） */
+
+static uint8_t s_prev_luma[MOTION_GW * MOTION_GH];  /* 背景模型：慢速跟随光照变化 */
+static bool    s_prev_valid;
+static int64_t s_motion_until_us;
+static volatile bool s_motion;   /* 最近一次判定的结果 */
+static volatile int  s_motion_changed;  /* 最近一次"变化格数"，日志标定用 */
+static volatile int  s_motion_avg;      /* 最近一次平均亮度差 */
+
+/* 用背景模型而不是"帧差"：室内自动曝光会让整幅亮度缓慢漂移，
+ * 直接帧差会把这种漂移判成运动（实测刚上电就恒定"有动静"）。
+ * 这里让背景每帧只向当前值靠 1/8，慢漂移被吸收，人走过留下的大块差异仍在。 */
+static bool motion_update(const uint8_t *frame, int w, int h)
+{
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+    int changed = 0;
+    long long acc = 0;
+    const size_t stride = (size_t)w * 2;
+    for (int gy = 0; gy < MOTION_GH; ++gy) {
+        const uint8_t *row = frame + (size_t)((gy * h) / MOTION_GH) * stride;
+        for (int gx = 0; gx < MOTION_GW; ++gx) {
+            const uint8_t v = row[(size_t)((gx * w) / MOTION_GW) * 2];
+            const int idx = gy * MOTION_GW + gx;
+            if (s_prev_valid) {
+                int d = (int)v - (int)s_prev_luma[idx];
+                if (d < 0) d = -d;
+                acc += d;
+                if (d >= MOTION_CELL_DIFF) changed++;
+                /* 朝当前值缓慢跟随：静止场景几秒内就被吸收，运动的人持续产生差异 */
+                s_prev_luma[idx] = (uint8_t)(((int)s_prev_luma[idx] * 7 + (int)v) / 8);
+            } else {
+                s_prev_luma[idx] = v;
+            }
+        }
+    }
+    const bool first = !s_prev_valid;
+    s_prev_valid = true;
+
+    const int64_t now = esp_timer_get_time();
+    const int cells = MOTION_GW * MOTION_GH;
+    s_motion_changed = changed;
+    s_motion_avg = (int)(acc / cells);
+    const bool active = (changed >= MOTION_CHANGED_MIN) || (s_motion_avg >= MOTION_AVG_MIN);
+    if (active) {
+        s_motion_until_us = now + (int64_t)MOTION_HOLD_MS * 1000;
+    }
+    s_motion = (s_motion_until_us > now) || first;
+    return s_motion;
+}
+
 static uint32_t uptime_s(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000000);
@@ -102,6 +167,9 @@ static void detect_loop(void *arg)
         img.width    = (uint16_t)cs.width;
         img.height   = (uint16_t)cs.height;
         img.pix_type = dl::image::DL_IMAGE_PIX_TYPE_YUYV;
+
+        /* 动检门控：先花 <2ms 判断画面有没有动静，再决定要不要跑 340ms 的人体模型 */
+        const bool motion = motion_update(s_yuyv, cs.width, cs.height);
 
         detect_status_t st = {};
         float  best_face = 0.f, best_ped = 0.f;
@@ -151,7 +219,9 @@ static void detect_loop(void *arg)
             c_ped_cnt = 0;
         } else {
             const bool face_ok = (best_face >= cfg.face_threshold);
-            const bool person_due = !face_ok &&
+            /* 三个条件同时满足才跑人体：人脸没达标（否则让位给快速复核）、
+             * 画面有动静（没人时别白烧 340ms）、距上次推理超过 PERSON_MIN_GAP_MS */
+            const bool person_due = !face_ok && motion &&
                                     (c_ped_us == 0 ||
                                      (esp_timer_get_time() - c_ped_us) >= (int64_t)PERSON_MIN_GAP_MS * 1000);
             if (person_due) {
@@ -305,13 +375,14 @@ static void detect_loop(void *arg)
                 const float span_s = (float)(now_us - win_start_us) / 1000000.0f;
                 ESP_LOGI(TAG,
                          "检测速度: %.1f Hz (人脸 %.1f Hz, 人体 %.1f Hz), "
-                         "人脸均 %.0f ms, 人体均 %.0f ms, 帧 %dx%d",
+                         "人脸均 %.0f ms, 人体均 %.0f ms, 帧 %dx%d, 动检=%s(%d格/均%d)",
                          (double)(win_n / span_s),
                          (double)(win_face_n / span_s),
                          (double)(win_ped_n / span_s),
                          win_face_n ? (double)win_face_ms / win_face_n : 0.0,
                          win_ped_n  ? (double)win_ped_ms  / win_ped_n  : 0.0,
-                         cs.width, cs.height);
+                         cs.width, cs.height, s_motion ? "有动静" : "静止",
+                         s_motion_changed, s_motion_avg);
                 win_start_us = now_us;
                 win_n = 0;
                 win_face_n = 0;

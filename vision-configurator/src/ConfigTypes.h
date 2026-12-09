@@ -33,6 +33,14 @@ struct VisionConfig {
     QString  customText;             ///< 自定义输出内容：命中后逐字符键入（ASCII）。
     QString  apSsid;                 ///< 回落 AP 模式的热点名称（1~32 字节）。
     QString  apPassword;             ///< 热点密码：空=开放网络，否则 8~63 字节。
+    /* 局域网寻址：DHCP 拿的地址会随路由器租约变化，想固定就填静态地址；
+     * 或者干脆用域名 http://<mdnsHost>.local/ 访问，IP 变了也不影响。 */
+    bool     netDhcp       = true;   ///< true=DHCP 自动获取；false=用下面的静态地址。
+    QString  netIp;                  ///< 静态 IP，如 192.168.124.50。
+    QString  netMask;                ///< 子网掩码，如 255.255.255.0。
+    QString  netGw;                  ///< 网关。
+    QString  netDns;                 ///< DNS（可留空）。
+    QString  mdnsHost = QStringLiteral("esp32cam"); ///< 域名前缀：http://<mdnsHost>.local/。
 };
 
 /** 固件上报的运行时状态（缺失字段保持默认）。 */

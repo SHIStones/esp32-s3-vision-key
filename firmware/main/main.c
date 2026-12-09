@@ -156,8 +156,8 @@ void app_main(void)
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "HTTP/Wi-Fi 启动失败: %s", esp_err_to_name(ret));
     } else {
-        ESP_LOGI(TAG, "服务已就绪: 局域网 http://%s/ (或 http://esp32cam.local/)",
-                 stream_server_get_ip());
+        ESP_LOGI(TAG, "服务已就绪: 局域网 http://%s/ (或 http://%s.local/)",
+                 stream_server_get_ip(), stream_server_get_host());
     }
 
     /* --- 视觉检测 + BLE HID 键盘 + 串口配置链路 --- */

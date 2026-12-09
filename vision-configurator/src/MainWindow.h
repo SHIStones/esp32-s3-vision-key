@@ -48,6 +48,7 @@ private:
     QWidget *buildConnectionRow();
     QWidget *buildConfigGroup();
     QWidget *buildApGroup();
+    QWidget *buildNetGroup();
     QWidget *buildButtonRow();
     QWidget *buildStatusGroup();
     QWidget *buildLogGroup();
@@ -88,6 +89,14 @@ private:
     QLineEdit   *m_apSsidEdit     = nullptr;
     QLineEdit   *m_apPassEdit     = nullptr;
     QPushButton *m_apPassToggle   = nullptr;   /* 显示/隐藏热点密码，方便核对是否输错 */
+
+    /* 局域网地址：固定 IP 与域名，解决"重启后 IP 变了、地址记不住" */
+    QComboBox   *m_netModeCombo   = nullptr;   /* 自动获取(DHCP) / 固定 IP */
+    QLineEdit   *m_netIpEdit      = nullptr;
+    QLineEdit   *m_netMaskEdit    = nullptr;
+    QLineEdit   *m_netGwEdit      = nullptr;
+    QLineEdit   *m_netDnsEdit     = nullptr;
+    QLineEdit   *m_mdnsHostEdit   = nullptr;
     QComboBox   *m_triggerCombo  = nullptr;
     QComboBox   *m_customModCombo = nullptr;
     QComboBox   *m_customKeyCombo = nullptr;
@@ -102,6 +111,7 @@ private:
     QLabel *m_blePairBadge  = nullptr;
     QLabel *m_netBadge      = nullptr;   /* 有没有连上路由器 / 为什么没连上 */
     QLabel *m_ipBadge       = nullptr;   /* 拿到 IP 后的地址 */
+    QLabel *m_hostBadge     = nullptr;   /* 域名（mDNS），IP 变了也能用这个访问 */
     QLabel *m_rssiBadge     = nullptr;   /* 连上时的信号强度 */
     QLabel *m_faceCountBadge = nullptr;
     QLabel *m_personCountBadge = nullptr;
@@ -115,11 +125,14 @@ private:
     QLabel      *m_streamUrlLabel = nullptr;
     QPushButton *m_openUrlBtn     = nullptr;
     QPushButton *m_copyUrlBtn     = nullptr;
-    QString      m_pageUrl;
+    QString      m_pageUrl;         /* 「打开实时画面」按钮实际打开的地址（域名优先） */
     QString      m_mjpegUrl;
+    QString      m_hostUrl;         /* http://host.local/，IP 变了也能用 */
+    QString      m_ipUrl;           /* http://<ip>/，mDNS 不通时的兜底 */
     QString      m_lastNetState;    /* 上一次的网络状态，只在变化时写日志 */
     void         updateStreamUrl(const QString &pageUrl, const QString &mjpegUrl,
-                                 const QString &mode, const QString &ip);
+                                 const QString &mode, const QString &ip,
+                                 const QString &hostUrl);
     void         clearStreamUrl();
 
     QPlainTextEdit *m_logEdit = nullptr;

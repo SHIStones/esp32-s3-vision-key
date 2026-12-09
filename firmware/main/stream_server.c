@@ -32,6 +32,7 @@
 #include "camera.h"
 #include "stream_server.h"
 #include "config_store.h"
+#include "llmnr.h"
 
 static const char *TAG = "http";
 
@@ -42,7 +43,10 @@ static SemaphoreHandle_t s_got_ip;
 
 /* 记录当前可用访问地址, 供日志和 /api/info 使用 */
 static char s_ip_str[16] = "0.0.0.0";
+static char s_host_str[33] = "esp32cam";   /* mDNS 主机名，不含 .local */
+static bool s_mdns_up;
 static bool s_ap_mode;
+static volatile bool s_suppress_reconnect;
 
 /* Wi-Fi 连接状态机：上位机靠这几个量回答"到底连没连上路由器、为什么没连上" */
 typedef enum {
@@ -608,6 +612,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         }
         s_wifi_state = WIFI_ST_CONNECTING;
         s_rssi = 0;
+        if (s_suppress_reconnect) {
+            return;   /* 正在按新地址重连，别在这里又补一次 connect */
+        }
         vTaskDelay(pdMS_TO_TICKS(1000));
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
@@ -635,6 +642,53 @@ static esp_err_t wifi_netif_common(void)
     return esp_wifi_init(&init_cfg);
 }
 
+/* 按配置决定 STA 的寻址方式：DHCP 自动获取 / 静态地址（地址永远不变） */
+static esp_err_t netif_apply_ip_config(void)
+{
+    app_config_t cfg;
+    config_store_get(&cfg);
+    snprintf(s_host_str, sizeof(s_host_str), "%s",
+             cfg.mdns_host[0] != '\0' ? cfg.mdns_host : "esp32cam");
+
+    if (cfg.net_dhcp) {
+        esp_err_t derr = esp_netif_dhcpc_start(s_netif_sta);
+        if (derr != ESP_OK && derr != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
+            ESP_LOGW(TAG, "启动 DHCP 客户端失败: %s", esp_err_to_name(derr));
+        }
+        ESP_LOGI(TAG, "地址方式: DHCP 自动获取（路由器换租约时 IP 可能变，建议用 http://%s.local/）",
+                 s_host_str);
+        return ESP_OK;
+    }
+
+    esp_err_t err = esp_netif_dhcpc_stop(s_netif_sta);
+    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+        ESP_LOGW(TAG, "停止 DHCP 客户端失败: %s", esp_err_to_name(err));
+    }
+    esp_netif_ip_info_t ip = {0};
+    if (esp_netif_str_to_ip4(cfg.net_ip, &ip.ip) != ESP_OK ||
+        esp_netif_str_to_ip4(cfg.net_mask, &ip.netmask) != ESP_OK ||
+        esp_netif_str_to_ip4(cfg.net_gw, &ip.gw) != ESP_OK) {
+        ESP_LOGE(TAG, "静态地址格式非法，退回 DHCP");
+        esp_netif_dhcpc_start(s_netif_sta);
+        return ESP_ERR_INVALID_ARG;
+    }
+    err = esp_netif_set_ip_info(s_netif_sta, &ip);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "设置静态 IP 失败: %s", esp_err_to_name(err));
+        return err;
+    }
+    if (cfg.net_dns[0] != '\0') {
+        esp_netif_dns_info_t dn = {0};
+        dn.ip.type = ESP_IPADDR_TYPE_V4;
+        if (esp_netif_str_to_ip4(cfg.net_dns, &dn.ip.u_addr.ip4) == ESP_OK) {
+            esp_netif_set_dns_info(s_netif_sta, ESP_NETIF_DNS_MAIN, &dn);
+        }
+    }
+    ESP_LOGI(TAG, "地址方式: 静态 %s / %s，网关 %s（断电重启也不会变）",
+             cfg.net_ip, cfg.net_mask, cfg.net_gw);
+    return ESP_OK;
+}
+
 /* 以 STA 方式连接路由器; 成功返回 ESP_OK 并填充 s_ip_str */
 static esp_err_t wifi_start_sta(void)
 {
@@ -649,6 +703,15 @@ static esp_err_t wifi_start_sta(void)
     ESP_RETURN_ON_FALSE(s_got_ip, ESP_ERR_NO_MEM, TAG, "创建信号量失败");
 
     s_netif_sta = esp_netif_create_default_wifi_sta();
+    /* 先定寻址方式（DHCP / 静态），再启动 Wi-Fi 才会用上这个地址 */
+    netif_apply_ip_config();
+    /* DHCP 主机名（option 12）：路由器会把 "esp32cam" 记进它的本地名字表，
+     * 于是 Windows 的 ping/浏览器直接敲 http://esp32cam 就能通，
+     * 不必依赖 .local（Windows 系统解析器默认不走 mDNS）。 */
+    esp_err_t herr = esp_netif_set_hostname(s_netif_sta, s_host_str);
+    if (herr != ESP_OK) {
+        ESP_LOGW(TAG, "设置 DHCP 主机名失败: %s", esp_err_to_name(herr));
+    }
 
     ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
                         wifi_event_handler, NULL, NULL), TAG, "注册 WIFI 事件失败");
@@ -767,10 +830,11 @@ static void mdns_start(void)
         ESP_LOGW(TAG, "mDNS 启动失败, 只能用 IP 访问");
         return;
     }
-    mdns_hostname_set("esp32cam");
+    mdns_hostname_set(s_host_str);
     mdns_instance_name_set("ESP32-S3 OV2640 Camera");
     mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
-    ESP_LOGI(TAG, "mDNS 就绪: http://esp32cam.local/");
+    s_mdns_up = true;
+    ESP_LOGI(TAG, "mDNS 就绪: http://%s.local/", s_host_str);
 }
 
 /* AP 回落模式下的默认 AP 配置需要先进入 AP 模式, STA 之后切模式前要 stop */
@@ -779,8 +843,9 @@ static esp_err_t wifi_start(void)
     ESP_RETURN_ON_ERROR(wifi_netif_common(), TAG, "wifi 通用初始化失败");
 
     if (wifi_start_sta() == ESP_OK) {
-        ESP_LOGI(TAG, "网络就绪(STA): 局域网访问 http://%s/ 或 http://esp32cam.local/", s_ip_str);
+        ESP_LOGI(TAG, "网络就绪(STA): 局域网访问 http://%s/ 或 http://%s.local/", s_ip_str, s_host_str);
         mdns_start();
+        llmnr_start();   /* 让 Windows 也能直接敲 http://%s/ 这种主机名 */
         return ESP_OK;
     }
 
@@ -793,6 +858,49 @@ static esp_err_t wifi_start(void)
 const char *stream_server_get_ip(void)
 {
     return s_ip_str;
+}
+
+const char *stream_server_get_host(void)
+{
+    return s_host_str;
+}
+
+esp_err_t stream_server_apply_net_config(void)
+{
+    if (s_ap_mode) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    app_config_t cfg;
+    config_store_get(&cfg);
+    snprintf(s_host_str, sizeof(s_host_str), "%s",
+             cfg.mdns_host[0] != '\0' ? cfg.mdns_host : "esp32cam");
+    if (s_mdns_up) {
+        mdns_hostname_set(s_host_str);
+        ESP_LOGI(TAG, "域名已更新: http://%s.local/", s_host_str);
+    }
+
+    ESP_LOGI(TAG, "按新地址配置重连 Wi-Fi ...");
+    s_suppress_reconnect = true;
+    esp_wifi_stop();
+    s_wifi_state = WIFI_ST_CONNECTING;
+    if (s_got_ip) {
+        while (xSemaphoreTake(s_got_ip, 0) == pdTRUE) {
+        }
+    }
+    netif_apply_ip_config();
+    esp_err_t err = esp_wifi_start();
+    s_suppress_reconnect = false;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "重启 Wi-Fi 失败: %s", esp_err_to_name(err));
+        return err;
+    }
+    if (s_got_ip && xSemaphoreTake(s_got_ip, pdMS_TO_TICKS(15000)) == pdTRUE) {
+        ESP_LOGI(TAG, "重连完成, 新地址 http://%s/ (http://%s.local/)", s_ip_str, s_host_str);
+        return ESP_OK;
+    }
+    ESP_LOGW(TAG, "15 秒内没拿到新地址, 保持原配置重试中");
+    return ESP_ERR_TIMEOUT;
 }
 
 bool stream_server_is_ap_mode(void)

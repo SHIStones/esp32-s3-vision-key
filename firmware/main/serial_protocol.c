@@ -63,6 +63,12 @@ static void add_config(cJSON *root, const app_config_t *c)
     cJSON_AddNumberToObject(root, "custom_mod",  c->custom_mod);
     cJSON_AddNumberToObject(root, "custom_key",  c->custom_key);
     cJSON_AddStringToObject(root, "custom_text", c->custom_text);
+    cJSON_AddBoolToObject(root, "net_dhcp",   c->net_dhcp);
+    cJSON_AddStringToObject(root, "net_ip",   c->net_ip);
+    cJSON_AddStringToObject(root, "net_mask", c->net_mask);
+    cJSON_AddStringToObject(root, "net_gw",   c->net_gw);
+    cJSON_AddStringToObject(root, "net_dns",  c->net_dns);
+    cJSON_AddStringToObject(root, "mdns_host", c->mdns_host);
 }
 
 static void add_status(cJSON *root, const detect_status_t *st)
@@ -85,14 +91,24 @@ static void add_status(cJSON *root, const detect_status_t *st)
     cJSON_AddBoolToObject(root,   "face_enable",      cfg.face_enable);
     cJSON_AddBoolToObject(root,   "person_enable",    cfg.person_enable);
 
-    /* 网络与实时画面地址：上位机据此展示可点击的流地址，省得用户自己去路由器里翻 IP */
+    /* 网络与实时画面地址：上位机据此展示可点击的流地址，省得用户自己去路由器里翻 IP。
+     IP 会随路由器租约变化，所以同时给一份域名（mDNS，形如 esp32cam.local），
+     上位机优先展示域名，用户点哪个都能开。 */
     const char *ip = stream_server_get_ip();
-    char url_page[32], url_mjpeg[32], url_snapshot[32];
-    snprintf(url_page,     sizeof(url_page),     "http://%s/", ip);
-    snprintf(url_mjpeg,    sizeof(url_mjpeg),    "http://%s/stream", ip);
-    snprintf(url_snapshot, sizeof(url_snapshot), "http://%s/snapshot", ip);
+    const char *host = stream_server_get_host();
+    char url_page[48], url_mjpeg[48], url_snapshot[48];
+    char url_page_host[64], url_mjpeg_host[64];
+    snprintf(url_page,        sizeof(url_page),        "http://%s/", ip);
+    snprintf(url_mjpeg,       sizeof(url_mjpeg),       "http://%s/stream", ip);
+    snprintf(url_snapshot,    sizeof(url_snapshot),    "http://%s/snapshot", ip);
+    snprintf(url_page_host,   sizeof(url_page_host),   "http://%s.local/", host);
+    snprintf(url_mjpeg_host,  sizeof(url_mjpeg_host),  "http://%s.local/stream", host);
     cJSON_AddStringToObject(root, "net_mode",      stream_server_is_ap_mode() ? "AP" : "STA");
     cJSON_AddStringToObject(root, "ip",            ip);
+    cJSON_AddStringToObject(root, "host",          host);
+    cJSON_AddStringToObject(root, "page_host_url", url_page_host);
+    cJSON_AddStringToObject(root, "mjpeg_host_url", url_mjpeg_host);
+    cJSON_AddBoolToObject(root,   "net_dhcp",      cfg.net_dhcp);
     /* 连接状态：让上位机能直接回答"到底连没连上路由器、为什么没连上" */
     cJSON_AddStringToObject(root, "wifi_state",    stream_server_get_wifi_state());
     cJSON_AddStringToObject(root, "wifi_ssid",     stream_server_get_target_ssid());
@@ -162,6 +178,15 @@ static void handle_set(const cJSON *root)
     old_ap_pass[sizeof(old_ap_pass) - 1] = '\0';
 
     cJSON *v;
+    /* 网络相关改动要判断"是否变了"，变了就重连一次让新地址立刻生效 */
+    const bool old_dhcp = cfg.net_dhcp;
+    char old_net[5][16];
+    snprintf(old_net[0], 16, "%s", cfg.net_ip);
+    snprintf(old_net[1], 16, "%s", cfg.net_mask);
+    snprintf(old_net[2], 16, "%s", cfg.net_gw);
+    snprintf(old_net[3], 16, "%s", cfg.net_dns);
+    char old_host[33];
+    snprintf(old_host, sizeof(old_host), "%s", cfg.mdns_host);
     if ((v = cJSON_GetObjectItemCaseSensitive(root, "detect_enable")) && cJSON_IsBool(v))
         cfg.detect_enable = cJSON_IsTrue(v);
     if ((v = cJSON_GetObjectItemCaseSensitive(root, "face_enable")) && cJSON_IsBool(v))
@@ -196,6 +221,23 @@ static void handle_set(const cJSON *root)
     }
     if ((v = cJSON_GetObjectItemCaseSensitive(root, "ble_enable")) && cJSON_IsBool(v))
         cfg.ble_enable = cJSON_IsTrue(v);
+    if ((v = cJSON_GetObjectItemCaseSensitive(root, "net_dhcp")) && cJSON_IsBool(v))
+        cfg.net_dhcp = cJSON_IsTrue(v);
+    if ((v = cJSON_GetObjectItemCaseSensitive(root, "net_ip")) && cJSON_IsString(v)) {
+        snprintf(cfg.net_ip, sizeof(cfg.net_ip), "%s", v->valuestring ? v->valuestring : "");
+    }
+    if ((v = cJSON_GetObjectItemCaseSensitive(root, "net_mask")) && cJSON_IsString(v)) {
+        snprintf(cfg.net_mask, sizeof(cfg.net_mask), "%s", v->valuestring ? v->valuestring : "");
+    }
+    if ((v = cJSON_GetObjectItemCaseSensitive(root, "net_gw")) && cJSON_IsString(v)) {
+        snprintf(cfg.net_gw, sizeof(cfg.net_gw), "%s", v->valuestring ? v->valuestring : "");
+    }
+    if ((v = cJSON_GetObjectItemCaseSensitive(root, "net_dns")) && cJSON_IsString(v)) {
+        snprintf(cfg.net_dns, sizeof(cfg.net_dns), "%s", v->valuestring ? v->valuestring : "");
+    }
+    if ((v = cJSON_GetObjectItemCaseSensitive(root, "mdns_host")) && cJSON_IsString(v)) {
+        snprintf(cfg.mdns_host, sizeof(cfg.mdns_host), "%s", v->valuestring ? v->valuestring : "");
+    }
     if ((v = cJSON_GetObjectItemCaseSensitive(root, "trigger")) && cJSON_IsString(v)) {
         strncpy(cfg.trigger, v->valuestring, sizeof(cfg.trigger) - 1);
         cfg.trigger[sizeof(cfg.trigger) - 1] = '\0';
@@ -234,6 +276,21 @@ static void handle_set(const cJSON *root)
             }
         } else if (!cfg.ble_enable && old_ble) {
             ble_hid_kbd_deinit();
+        }
+        /* 网络参数变了：立刻按新地址重连一次（DHCP/静态切换、改 IP、改域名都走这里） */
+        const bool net_changed = (cfg.net_dhcp != old_dhcp) ||
+                                 strcmp(cfg.net_ip,   old_net[0]) != 0 ||
+                                 strcmp(cfg.net_mask, old_net[1]) != 0 ||
+                                 strcmp(cfg.net_gw,   old_net[2]) != 0 ||
+                                 strcmp(cfg.net_dns,  old_net[3]) != 0 ||
+                                 strcmp(cfg.mdns_host, old_host) != 0;
+        if (net_changed) {
+            esp_err_t nerr = stream_server_apply_net_config();
+            if (nerr == ESP_ERR_INVALID_STATE) {
+                ESP_LOGI(TAG, "当前是 AP 模式，新网络参数已保存，下次连路由器时生效");
+            } else if (nerr != ESP_OK) {
+                ESP_LOGW(TAG, "应用新网络参数失败: %s", esp_err_to_name(nerr));
+            }
         }
         reply_ok("set", "applied");
     } else {

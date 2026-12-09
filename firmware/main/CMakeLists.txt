@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "main.c" "camera.c" "stream_server.c"
          "config_store.c" "ble_hid_kbd.c" "serial_protocol.c"
-         "esp_hid_gap.c" "detect_task.cpp"
+         "esp_hid_gap.c" "llmnr.c" "detect_task.cpp"
     INCLUDE_DIRS "."
     PRIV_REQUIRES esp_driver_cam esp_driver_i2c esp_driver_gpio
                   esp_psram nvs_flash esp_http_server

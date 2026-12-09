@@ -75,6 +75,7 @@ void MainWindow::buildUi() {
     paramLayout->addWidget(buildConnectionRow());
     paramLayout->addWidget(buildConfigGroup());
     paramLayout->addWidget(buildApGroup());
+    paramLayout->addWidget(buildNetGroup());
     paramLayout->addWidget(buildButtonRow());
     paramLayout->addWidget(buildStatusGroup());
     paramLayout->addStretch(1);
@@ -380,6 +381,78 @@ QWidget *MainWindow::buildApGroup() {
     return box;
 }
 
+/* 局域网地址：固定 IP + 域名。<br>
+ * DHCP 拿到的地址会随路由器租约变化（现场就遇到过重启后从 .66 变成 .17），
+ * 所以这里给了两条"地址不再变"的路子：填固定 IP，或者直接用域名访问。 */
+QWidget *MainWindow::buildNetGroup() {
+    auto *box = new QGroupBox(QStringLiteral("局域网地址（固定 IP / 域名）"));
+    auto *grid = new QGridLayout(box);
+    grid->setColumnStretch(1, 1);
+    grid->setColumnStretch(3, 1);
+
+    grid->addWidget(new QLabel(QStringLiteral("地址方式:")), 0, 0);
+    m_netModeCombo = new QComboBox();
+    m_netModeCombo->addItem(QStringLiteral("自动获取（DHCP，地址可能变）"), true);
+    m_netModeCombo->addItem(QStringLiteral("固定 IP（断电重启也不变）"), false);
+    m_netModeCombo->setToolTip(QStringLiteral("选固定 IP 后，下面的地址/掩码/网关会写进板子，重启也保持不变"));
+    grid->addWidget(m_netModeCombo, 0, 1);
+
+    grid->addWidget(new QLabel(QStringLiteral("域名:")), 0, 2);
+    auto *hostRow = new QWidget();
+    auto *hostLayout = new QHBoxLayout(hostRow);
+    hostLayout->setContentsMargins(0, 0, 0, 0);
+    m_mdnsHostEdit = new QLineEdit();
+    m_mdnsHostEdit->setPlaceholderText(QStringLiteral("esp32cam"));
+    m_mdnsHostEdit->setMaxLength(32);
+    m_mdnsHostEdit->setToolTip(QStringLiteral("访问地址就是 http://<这里填的>.local/，与 IP 无关"));
+    hostLayout->addWidget(m_mdnsHostEdit, 1);
+    auto *suffix = new QLabel(QStringLiteral(".local"));
+    suffix->setObjectName(QStringLiteral("hintLabel"));
+    hostLayout->addWidget(suffix);
+    grid->addWidget(hostRow, 0, 3);
+
+    grid->addWidget(new QLabel(QStringLiteral("IP 地址:")), 1, 0);
+    m_netIpEdit = new QLineEdit();
+    m_netIpEdit->setPlaceholderText(QStringLiteral("192.168.124.50"));
+    grid->addWidget(m_netIpEdit, 1, 1);
+
+    grid->addWidget(new QLabel(QStringLiteral("子网掩码:")), 1, 2);
+    m_netMaskEdit = new QLineEdit();
+    m_netMaskEdit->setPlaceholderText(QStringLiteral("255.255.255.0"));
+    grid->addWidget(m_netMaskEdit, 1, 3);
+
+    grid->addWidget(new QLabel(QStringLiteral("网关:")), 2, 0);
+    m_netGwEdit = new QLineEdit();
+    m_netGwEdit->setPlaceholderText(QStringLiteral("192.168.124.1"));
+    grid->addWidget(m_netGwEdit, 2, 1);
+
+    grid->addWidget(new QLabel(QStringLiteral("DNS:")), 2, 2);
+    m_netDnsEdit = new QLineEdit();
+    m_netDnsEdit->setPlaceholderText(QStringLiteral("可留空"));
+    grid->addWidget(m_netDnsEdit, 2, 3);
+
+    auto *hint = new QLabel(QStringLiteral(
+        "改完点“应用配置”，板子会立即按新地址重连一次。固定 IP 要和路由器同网段（网关一般是 x.x.x.1），"
+        "填错会连不上，届时用串口改回“自动获取”。域名方式不依赖路由器，手机与没装代理的电脑可直接用 "
+        "http://esp32cam.local/ ；若这台电脑装了代理/虚拟网卡拦截组播，请改用 IP，或在 hosts 里加一行 "
+        "“192.168.124.50 esp32cam”。"));
+    hint->setObjectName(QStringLiteral("hintLabel"));
+    hint->setWordWrap(true);
+    grid->addWidget(hint, 3, 0, 1, 5);
+
+    auto syncEnabled = [this]() {
+        const bool dhcp = m_netModeCombo->currentData().toBool();
+        for (QLineEdit *e : {m_netIpEdit, m_netMaskEdit, m_netGwEdit, m_netDnsEdit}) {
+            if (e) e->setEnabled(!dhcp);
+        }
+    };
+    connect(m_netModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [syncEnabled](int) { syncEnabled(); });
+    syncEnabled();
+
+    return box;
+}
+
 /* 常用按键 → HID 键码（USB HID Usage ID, Keyboard/Keypad page 0x07） */
 void MainWindow::addKeyOptions(QComboBox *combo) {
     struct { const char *name; int code; } keys[] = {
@@ -439,6 +512,7 @@ QWidget *MainWindow::buildStatusGroup() {
     m_blePairBadge  = new QLabel(QStringLiteral("未绑定"));
     m_netBadge      = new QLabel(QStringLiteral("网络: —"));
     m_ipBadge       = new QLabel(QStringLiteral("IP: —"));
+    m_hostBadge     = new QLabel(QStringLiteral("域名: —"));
     m_rssiBadge     = new QLabel(QStringLiteral("信号: —"));
     m_faceCountBadge = new QLabel(QStringLiteral("人脸: 0"));
     m_personCountBadge = new QLabel(QStringLiteral("人体: 0"));
@@ -448,13 +522,15 @@ QWidget *MainWindow::buildStatusGroup() {
     m_psramBadge    = new QLabel(QStringLiteral("空闲 PSRAM: 0 KB"));
     m_uptimeBadge   = new QLabel(QStringLiteral("运行: 0 s"));
 
-    for (QLabel *b : {m_bleConnBadge, m_blePairBadge, m_netBadge, m_ipBadge, m_rssiBadge,
+    for (QLabel *b : {m_bleConnBadge, m_blePairBadge, m_netBadge, m_ipBadge, m_hostBadge, m_rssiBadge,
                       m_faceCountBadge, m_personCountBadge,
                       m_faceScoreBadge, m_personScoreBadge, m_heapBadge, m_psramBadge, m_uptimeBadge}) {
         b->setObjectName(QStringLiteral("badgeLabel"));
     }
     m_netBadge->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_ipBadge->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_hostBadge->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_hostBadge->setToolTip(QStringLiteral("用域名访问，路由器重新分配 IP 也不影响（需 mDNS 支持）"));
 
     grid->addWidget(m_bleConnBadge, 0, 0);
     grid->addWidget(m_blePairBadge, 0, 1);
@@ -468,6 +544,7 @@ QWidget *MainWindow::buildStatusGroup() {
     grid->addWidget(m_psramBadge, 2, 1);
     grid->addWidget(m_rssiBadge, 2, 2);
     grid->addWidget(m_uptimeBadge, 2, 3);
+    grid->addWidget(m_hostBadge, 3, 0, 1, 4);
 
     /* 实时画面地址：设备连上 Wi-Fi 后由固件上报，点击链接直接用系统浏览器打开 */
     m_streamUrlLabel = new QLabel(QStringLiteral("实时画面: —"));
@@ -499,8 +576,8 @@ QWidget *MainWindow::buildStatusGroup() {
     urlBtns->addWidget(m_copyUrlBtn);
     urlBtns->addStretch();
 
-    grid->addWidget(m_streamUrlLabel, 3, 0, 1, 2);
-    grid->addLayout(urlBtns, 3, 2, 1, 2);
+    grid->addWidget(m_streamUrlLabel, 4, 0, 1, 2);
+    grid->addLayout(urlBtns, 4, 2, 1, 2);
 
     return box;
 }
@@ -508,34 +585,57 @@ QWidget *MainWindow::buildStatusGroup() {
 void MainWindow::clearStreamUrl() {
     m_pageUrl.clear();
     m_mjpegUrl.clear();
+    m_hostUrl.clear();
+    m_ipUrl.clear();
     if (m_streamUrlLabel) m_streamUrlLabel->setText(QStringLiteral("实时画面: —"));
     if (m_openUrlBtn) m_openUrlBtn->setEnabled(false);
     if (m_copyUrlBtn) m_copyUrlBtn->setEnabled(false);
 }
 
-/* 地址只会变化在 DHCP 续租/掉线重连时，值相同就不重复刷界面，避免每 500ms 重排一次 */
+/* 地址只会在 DHCP 续租/掉线重连/改配置时变化，值相同就不重复刷界面，避免每 500ms 重排一次。
+ * 域名和 IP 都给出来：域名是"固定不变"的入口（推荐），IP 作为兜底（mDNS 不通时用）。 */
 void MainWindow::updateStreamUrl(const QString &pageUrl, const QString &mjpegUrl,
-                                 const QString &mode, const QString &ip) {
-    if (pageUrl.isEmpty() || ip.isEmpty() || ip == QStringLiteral("0.0.0.0")) {
+                                 const QString &mode, const QString &ip,
+                                 const QString &hostUrl) {
+    const bool hasIp = !ip.isEmpty() && ip != QStringLiteral("0.0.0.0");
+    if (hostUrl.isEmpty() && !hasIp) {
         clearStreamUrl();
         return;
     }
-    const bool same = (pageUrl == m_pageUrl && m_openUrlBtn->isEnabled());
+    const bool same = (hostUrl == m_hostUrl && pageUrl == m_ipUrl && m_openUrlBtn->isEnabled());
     m_mjpegUrl = mjpegUrl;
+    m_hostUrl = hostUrl;
+    m_ipUrl = pageUrl;
     if (same) return;
 
-    m_pageUrl = pageUrl;
+    /* 「打开/复制」优先给域名：IP 变了链接也不会失效 */
+    m_pageUrl = hostUrl.isEmpty() ? pageUrl : hostUrl;
     const QString hint = (mode == QStringLiteral("AP"))
                              ? QStringLiteral("板子热点，电脑需先连该热点")
                              : QStringLiteral("与板子同一局域网");
-    m_streamUrlLabel->setText(
-        QStringLiteral("实时画面: <a href=\"%1\" style=\"color:#38BDF8;text-decoration:none\">%1</a>"
-                       "　<span style=\"color:#94A3B8\">(%2)</span>")
-            .arg(pageUrl, hint));
+
+    QString html;
+    if (!hostUrl.isEmpty()) {
+        html += QStringLiteral("<a href=\"%1\" style=\"color:#38BDF8;text-decoration:none\">%1</a>"
+                               "　<span style=\"color:#94A3B8\">(域名，固定不变)</span>")
+                    .arg(hostUrl);
+    }
+    if (hasIp) {
+        if (!html.isEmpty()) html += QStringLiteral("　·　");
+        html += QStringLiteral("<span style=\"color:#94A3B8\">IP </span>"
+                               "<a href=\"http://%1/\" style=\"color:#94A3B8;text-decoration:none\">http://%1/</a>")
+                    .arg(ip);
+    }
+    html += QStringLiteral("　<span style=\"color:#94A3B8\">(%1)</span>").arg(hint);
+
+    m_streamUrlLabel->setText(QStringLiteral("实时画面: ") + html);
     m_openUrlBtn->setEnabled(true);
     m_copyUrlBtn->setEnabled(true);
     logMessage(QStringLiteral("网络"),
-               QStringLiteral("实时画面地址: %1（%2）").arg(pageUrl, hint),
+               QStringLiteral("实时画面地址: %1%2（%3）")
+                   .arg(hostUrl.isEmpty() ? QString() : hostUrl + QStringLiteral("　"),
+                        hasIp ? QStringLiteral("http://%1/").arg(ip) : QString(),
+                        hint),
                QStringLiteral("#38BDF8"));
 }
 
@@ -553,9 +653,19 @@ void MainWindow::refreshPorts() {
         const QString d = i.description().toLower();
         return d.contains(QStringLiteral("蓝牙")) || d.contains(QStringLiteral("bluetooth"));
     };
+    /* 明确像开发板的串口（USB-Serial/JTAG、CP210x、CH340/CH9102、FTDI）优先 */
+    auto isBoard = [](const QSerialPortInfo &i) {
+        const QString d = (i.description() + QLatin1Char(' ') + i.portName()).toLower();
+        return d.contains(QStringLiteral("usb")) || d.contains(QStringLiteral("jtag")) ||
+               d.contains(QStringLiteral("cp210")) || d.contains(QStringLiteral("ch340")) ||
+               d.contains(QStringLiteral("ch9102")) || d.contains(QStringLiteral("ftdi")) ||
+               d.contains(QStringLiteral("vendor"));
+    };
     std::stable_sort(infos.begin(), infos.end(),
                      [&](const QSerialPortInfo &a, const QSerialPortInfo &b) {
-                         return !isVirtual(a) && isVirtual(b);
+                         const int va = isVirtual(a) ? 2 : (isBoard(a) ? 0 : 1);
+                         const int vb = isVirtual(b) ? 2 : (isBoard(b) ? 0 : 1);
+                         return va < vb;
                      });
 
     for (const QSerialPortInfo &info : infos) {
@@ -564,8 +674,15 @@ void MainWindow::refreshPorts() {
             : QStringLiteral("%1 (%2)").arg(info.portName(), info.description());
         m_portCombo->addItem(label, info.portName());
     }
-    const int idx = m_portCombo->findData(current);
-    if (idx >= 0) m_portCombo->setCurrentIndex(idx);
+
+    /* 选端口的优先级：上次用的端口 > 当前选中的端口 > 第一个开发板串口 */
+    int idx = m_portCombo->findData(m_settings.lastPort());
+    if (idx < 0 && !current.isEmpty()) idx = m_portCombo->findData(current);
+    if (idx >= 0) {
+        m_portCombo->setCurrentIndex(idx);
+    } else if (m_portCombo->count() > 0) {
+        m_portCombo->setCurrentIndex(0);
+    }
 }
 
 /* 当前选中的端口名：下拉项优先用 data，手输文本退化为第一个空格前的部分。 */
@@ -774,6 +891,23 @@ void MainWindow::fillConfig(const QJsonObject &c) {
     if (m_apPassEdit && c.contains(QStringLiteral("ap_password")))
         m_apPassEdit->setText(c.value(QStringLiteral("ap_password")).toString());
 
+    /* 网络：老固件没有这些键，保持界面现值不动 */
+    if (c.contains(QStringLiteral("net_dhcp")) && m_netModeCombo) {
+        const bool dhcp = c.value(QStringLiteral("net_dhcp")).toBool(true);
+        const int ni = m_netModeCombo->findData(dhcp);
+        if (ni >= 0) m_netModeCombo->setCurrentIndex(ni);
+    }
+    if (m_netIpEdit && c.contains(QStringLiteral("net_ip")))
+        m_netIpEdit->setText(c.value(QStringLiteral("net_ip")).toString());
+    if (m_netMaskEdit && c.contains(QStringLiteral("net_mask")))
+        m_netMaskEdit->setText(c.value(QStringLiteral("net_mask")).toString());
+    if (m_netGwEdit && c.contains(QStringLiteral("net_gw")))
+        m_netGwEdit->setText(c.value(QStringLiteral("net_gw")).toString());
+    if (m_netDnsEdit && c.contains(QStringLiteral("net_dns")))
+        m_netDnsEdit->setText(c.value(QStringLiteral("net_dns")).toString());
+    if (m_mdnsHostEdit && c.contains(QStringLiteral("mdns_host")))
+        m_mdnsHostEdit->setText(c.value(QStringLiteral("mdns_host")).toString());
+
     const QString trigger = c.value(QStringLiteral("trigger")).toString(QStringLiteral("win_d"));
     const int idx = m_triggerCombo->findData(trigger);
     m_triggerCombo->setCurrentIndex(idx >= 0 ? idx : 0);
@@ -820,7 +954,8 @@ void MainWindow::fillStatus(const QJsonObject &st) {
         updateStreamUrl(st.value(QStringLiteral("page_url")).toString(),
                         st.value(QStringLiteral("mjpeg_url")).toString(),
                         st.value(QStringLiteral("net_mode")).toString(),
-                        st.value(QStringLiteral("ip")).toString());
+                        st.value(QStringLiteral("ip")).toString(),
+                        st.value(QStringLiteral("page_host_url")).toString());
     }
     const int faceCount = st.value(QStringLiteral("face_count")).toInt(0);
     const int personCount = st.value(QStringLiteral("person_count")).toInt(0);
@@ -912,6 +1047,19 @@ void MainWindow::fillStatus(const QJsonObject &st) {
                ip.isEmpty() ? QStringLiteral("还没拿到地址") : ip);
     styleBadge(m_rssiBadge, QStringLiteral("off"), rssiText, QString());
 
+    /* 域名：与 IP 不同，它不随路由器租约变化，是最稳的访问入口 */
+    const QString host = st.value(QStringLiteral("host")).toString();
+    const bool dhcp = st.value(QStringLiteral("net_dhcp")).toBool(true);
+    if (host.isEmpty()) {
+        styleBadge(m_hostBadge, QStringLiteral("off"), QStringLiteral("域名: —（固件不支持）"),
+                   QStringLiteral("该固件没有域名上报，只能用 IP 访问"));
+    } else {
+        styleBadge(m_hostBadge, netState,
+                   QStringLiteral("域名: http://%1.local/　%2")
+                       .arg(host, dhcp ? QStringLiteral("(自动获取 IP)") : QStringLiteral("(固定 IP)")),
+                   QStringLiteral("域名不随 IP 变化，浏览器/手机都能直接用这个地址打开画面"));
+    }
+
     /* 状态变化时写一条日志，便于回溯"什么时候连上/断开、什么原因" */
     const QString netKey = state + QLatin1Char('|') + reason + QLatin1Char('|') + ip;
     if (netKey != m_lastNetState) {
@@ -958,6 +1106,12 @@ VisionConfig MainWindow::collectConfig() const {
     if (m_confirmSpin) c.confirmCount = m_confirmSpin->value();
     if (m_apSsidEdit) c.apSsid = m_apSsidEdit->text().trimmed();
     if (m_apPassEdit) c.apPassword = m_apPassEdit->text();
+    if (m_netModeCombo) c.netDhcp = m_netModeCombo->currentData().toBool();
+    if (m_netIpEdit) c.netIp = m_netIpEdit->text().trimmed();
+    if (m_netMaskEdit) c.netMask = m_netMaskEdit->text().trimmed();
+    if (m_netGwEdit) c.netGw = m_netGwEdit->text().trimmed();
+    if (m_netDnsEdit) c.netDns = m_netDnsEdit->text().trimmed();
+    if (m_mdnsHostEdit) c.mdnsHost = m_mdnsHostEdit->text().trimmed();
     if (m_customTextEdit) c.customText = m_customTextEdit->text();
     if (m_customModCombo) c.customMod = m_customModCombo->currentData().toInt();
     if (m_customKeyCombo) c.customKey = m_customKeyCombo->currentData().toInt();
@@ -990,6 +1144,18 @@ void MainWindow::sendSet() {
     root.insert(QStringLiteral("custom_mod"), c.customMod);
     root.insert(QStringLiteral("custom_key"), c.customKey);
     root.insert(QStringLiteral("custom_text"), c.customText);
+    root.insert(QStringLiteral("net_dhcp"), c.netDhcp);
+    root.insert(QStringLiteral("net_ip"), c.netIp);
+    root.insert(QStringLiteral("net_mask"), c.netMask);
+    root.insert(QStringLiteral("net_gw"), c.netGw);
+    root.insert(QStringLiteral("net_dns"), c.netDns);
+    root.insert(QStringLiteral("mdns_host"), c.mdnsHost);
+    if (!c.netDhcp) {
+        logMessage(QStringLiteral("网络"),
+                   QStringLiteral("正在把板子改成固定地址 %1（网关 %2），板子会断开重连，等几秒")
+                       .arg(c.netIp, c.netGw),
+                   QStringLiteral("#B45309"));
+    }
     m_worker->sendLine(QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
 }
 

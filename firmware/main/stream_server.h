@@ -29,6 +29,20 @@ esp_err_t stream_server_start(void);
 const char *stream_server_get_ip(void);
 
 /**
+ * @brief 取 mDNS 主机名（不含 .local），默认 "esp32cam"
+ *
+ * 局域网内可用 http://<host>.local/ 访问，路由器换租约也不影响。
+ */
+const char *stream_server_get_host(void);
+
+/**
+ * @brief 按配置里的寻址方式重连一次 STA（DHCP / 静态 IP 切换后立即生效）
+ *
+ * 会断开当前连接并根据新配置重新拿地址；AP 模式返回 ESP_ERR_INVALID_STATE。
+ */
+esp_err_t stream_server_apply_net_config(void);
+
+/**
  * @brief 当前是否回落为 AP 模式
  *
  * true  = 没连上路由器，板子自己开热点（地址 192.168.4.1，电脑需连该热点才能访问）
