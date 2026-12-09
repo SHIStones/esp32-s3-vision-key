@@ -5,19 +5,24 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QLineEdit>
+#include <QNetworkInterface>
 #include <QScrollArea>
 #include <QSerialPortInfo>
+#include <QSet>
 #include <QTextCursor>
 #include <QTextStream>
+#include <QUdpSocket>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -438,7 +443,23 @@ QWidget *MainWindow::buildNetGroup() {
         "“192.168.124.50 esp32cam”。"));
     hint->setObjectName(QStringLiteral("hintLabel"));
     hint->setWordWrap(true);
-    grid->addWidget(hint, 3, 0, 1, 5);
+    grid->addWidget(hint, 4, 0, 1, 5);
+
+    /* 搜索设备：不知道板子这次拿到什么 IP 时，一条广播就能把它找出来 */
+    auto *discRow = new QWidget();
+    auto *discLayout = new QHBoxLayout(discRow);
+    discLayout->setContentsMargins(0, 0, 0, 0);
+    m_discoverBtn = new QPushButton(QStringLiteral("搜索设备"));
+    m_discoverBtn->setToolTip(QStringLiteral("和板子连同一个热点/局域网时，点这里会自动广播搜索，"
+                                             "找到后把地址填进来，不需要事先知道 IP"));
+    discLayout->addWidget(m_discoverBtn);
+    m_discoverLabel = new QLabel(QStringLiteral("不知道板子这次拿到什么 IP？点“搜索设备”，同一局域网内可直接找出来"));
+    m_discoverLabel->setObjectName(QStringLiteral("hintLabel"));
+    m_discoverLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_discoverLabel->setWordWrap(true);
+    discLayout->addWidget(m_discoverLabel, 1);
+    grid->addWidget(discRow, 3, 0, 1, 5);
+    connect(m_discoverBtn, &QPushButton::clicked, this, &MainWindow::discoverDevices);
 
     auto syncEnabled = [this]() {
         const bool dhcp = m_netModeCombo->currentData().toBool();
@@ -637,6 +658,140 @@ void MainWindow::updateStreamUrl(const QString &pageUrl, const QString &mjpegUrl
                         hasIp ? QStringLiteral("http://%1/").arg(ip) : QString(),
                         hint),
                QStringLiteral("#38BDF8"));
+}
+
+/* --------------------------- 局域网搜索设备 --------------------------- */
+
+/* 板子这次拿到什么 IP 不用去路由器后台翻：向 UDP 8099 发一条广播 "VISION?"，
+ * 板子回一条 JSON（ip / 域名 / SSID / 地址方式），找到后直接把地址填进来。
+ * 用广播而不是 mDNS 组播，是因为不少路由器丢客户端之间的组播，装了代理 TUN 的电脑更是发不出去。 */
+void MainWindow::discoverDevices() {
+    if (!m_discoverBtn || !m_discoverLabel) return;
+
+    logMessage(QStringLiteral("网络"), QStringLiteral("正在局域网内搜索设备（UDP 8099 广播）…"));
+    m_discoverBtn->setEnabled(false);
+    m_discoverLabel->setText(QStringLiteral("正在搜索…"));
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+
+    QUdpSocket sock;
+    QList<QJsonObject> found;
+    QSet<QString> seen;
+
+    if (!sock.bind(QHostAddress(QHostAddress::AnyIPv4), quint16(0))) {
+        QApplication::restoreOverrideCursor();
+        m_discoverBtn->setEnabled(true);
+        m_discoverLabel->setText(QStringLiteral("搜索失败：无法创建 UDP 套接字"));
+        logMessage(QStringLiteral("error"), QStringLiteral("搜索失败：%1").arg(sock.errorString()),
+                   QStringLiteral("#E11D48"));
+        return;
+    }
+
+    /* 受限广播 + 各网卡的子网广播，双保险 */
+    const QByteArray req("VISION?");
+    QSet<QString> targets{QStringLiteral("255.255.255.255")};
+    for (const QNetworkInterface &iface : QNetworkInterface::allInterfaces()) {
+        if (!(iface.flags().testFlag(QNetworkInterface::IsUp)) ||
+            !(iface.flags().testFlag(QNetworkInterface::IsRunning))) {
+            continue;
+        }
+        for (const QNetworkAddressEntry &entry : iface.addressEntries()) {
+            if (entry.ip().protocol() != QAbstractSocket::IPv4Protocol) continue;
+            const QHostAddress bcast = entry.broadcast();
+            if (!bcast.isNull()) targets.insert(bcast.toString());
+        }
+    }
+    for (const QString &t : targets) {
+        sock.writeDatagram(req, QHostAddress(t), 8099);
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 2000) {
+        if (!sock.waitForReadyRead(250)) {
+            if (!found.isEmpty()) break;      /* 已经找到，不用等满 2 秒 */
+            continue;
+        }
+        while (sock.hasPendingDatagrams()) {
+            QByteArray buf;
+            buf.resize(int(sock.pendingDatagramSize()));
+            QHostAddress from;
+            quint16 fromPort = 0;
+            const qint64 n = sock.readDatagram(buf.data(), buf.size(), &from, &fromPort);
+            if (n <= 0) continue;
+            buf.truncate(int(n));
+            const QJsonObject obj = QJsonDocument::fromJson(buf).object();
+            if (obj.value(QStringLiteral("evt")).toString() != QStringLiteral("discover")) continue;
+            const QString ip = obj.value(QStringLiteral("ip")).toString();
+            if (ip.isEmpty() || seen.contains(ip)) continue;
+            seen.insert(ip);
+            found.append(obj);
+        }
+    }
+
+    QApplication::restoreOverrideCursor();
+    m_discoverBtn->setEnabled(true);
+
+    if (found.isEmpty()) {
+        m_discoverLabel->setText(QStringLiteral("没搜到设备：确认板子已连上同一个热点，且电脑也在该局域网"));
+        logMessage(QStringLiteral("网络"),
+                   QStringLiteral("没搜到设备（板子要先连上同一个热点/局域网；USB 插着也可以直接用串口读）"),
+                   QStringLiteral("#F59E0B"));
+        return;
+    }
+
+    auto describe = [](const QJsonObject &o) {
+        const QString ip = o.value(QStringLiteral("ip")).toString();
+        const QString host = o.value(QStringLiteral("host")).toString();
+        const QString ssid = o.value(QStringLiteral("ssid")).toString();
+        const bool dhcp = o.value(QStringLiteral("dhcp")).toBool(true);
+        const bool ap = o.value(QStringLiteral("mode")).toString() == QStringLiteral("AP");
+        return QStringLiteral("%1  ·  域名 %2  ·  %3  ·  %4")
+            .arg(ip, host.isEmpty() ? QStringLiteral("—") : host,
+                 ssid.isEmpty() ? QStringLiteral("(未连路由器)") : ssid,
+                 ap ? QStringLiteral("热点") : (dhcp ? QStringLiteral("自动获取") : QStringLiteral("固定 IP")));
+    };
+
+    QJsonObject chosen = found.first();
+    if (found.size() > 1) {
+        QStringList items;
+        for (const QJsonObject &o : found) items << describe(o);
+        bool ok = false;
+        const QString pick = QInputDialog::getItem(this, QStringLiteral("搜索设备"),
+                                                   QStringLiteral("找到 %1 台设备，选择要使用的一台：").arg(found.size()),
+                                                   items, 0, false, &ok);
+        if (!ok) {
+            m_discoverLabel->setText(QStringLiteral("已取消（找到 %1 台设备）").arg(found.size()));
+            return;
+        }
+        chosen = found.at(items.indexOf(pick));
+    }
+
+    const QString ip = chosen.value(QStringLiteral("ip")).toString();
+    const QString host = chosen.value(QStringLiteral("host")).toString();
+    const QString ssid = chosen.value(QStringLiteral("ssid")).toString();
+    const bool isAp = chosen.value(QStringLiteral("mode")).toString() == QStringLiteral("AP");
+    const QString hostUrl = host.isEmpty() ? QString() : QStringLiteral("http://%1.local/").arg(host);
+    const QString pageUrl = QStringLiteral("http://%1/").arg(ip);
+
+    /* 地址填进界面：域名与实时画面链接直接可用 */
+    if (host.isEmpty() == false) m_mdnsHostEdit->setText(host);
+    if (m_netIpEdit->text().trimmed().isEmpty()) m_netIpEdit->setText(ip);
+    updateStreamUrl(pageUrl, QStringLiteral("http://%1/stream").arg(ip),
+                    isAp ? QStringLiteral("AP") : QStringLiteral("STA"), ip, hostUrl);
+
+    m_discoverLabel->setText(QStringLiteral("已找到：%1").arg(describe(chosen)));
+    logMessage(QStringLiteral("网络"),
+               QStringLiteral("搜索到设备 %1（SSID %2，%3）→ %4%5")
+                   .arg(ip, ssid.isEmpty() ? QStringLiteral("—") : ssid,
+                        isAp ? QStringLiteral("热点模式") : QStringLiteral("已连路由器"),
+                        hostUrl.isEmpty() ? QString() : hostUrl + QStringLiteral("　"),
+                        pageUrl),
+               QStringLiteral("#22C55E"));
+    if (isAp) {
+        logMessage(QStringLiteral("网络"),
+                   QStringLiteral("板子现在是热点模式，电脑需要先连上它开的热点才能打开上面地址"),
+                   QStringLiteral("#F59E0B"));
+    }
 }
 
 /* ----------------------------- 连接控制 ----------------------------- */

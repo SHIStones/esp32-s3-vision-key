@@ -33,6 +33,7 @@
 #include "stream_server.h"
 #include "config_store.h"
 #include "llmnr.h"
+#include "discovery.h"
 
 static const char *TAG = "http";
 
@@ -567,6 +568,45 @@ static esp_err_t info_get(httpd_req_t *req)
     return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
 }
 
+/* GET /api/config：把 NVS 里的配置参数以 JSON 返回（不返回热点密码明文，只报是否设了密码） */
+static esp_err_t config_get(httpd_req_t *req)
+{
+    static char buf[1024];
+    app_config_t c;
+    config_store_get(&c);
+
+    const int len = snprintf(buf, sizeof(buf),
+        "{\"evt\":\"config\",\"ip\":\"%s\",\"host\":\"%s\",\"mode\":\"%s\","
+        "\"detect_enable\":%s,\"face_enable\":%s,\"person_enable\":%s,"
+        "\"threshold\":%.2f,\"face_threshold\":%.2f,\"person_threshold\":%.2f,"
+        "\"period_ms\":%u,\"cooldown_ms\":%u,\"log_ms\":%u,\"confirm_count\":%u,"
+        "\"ble_enable\":%s,\"trigger\":\"%s\",\"custom_text\":\"%s\","
+        "\"ap_ssid\":\"%s\",\"ap_has_password\":%s,"
+        "\"net_dhcp\":%s,\"net_ip\":\"%s\",\"net_mask\":\"%s\",\"net_gw\":\"%s\","
+        "\"net_dns\":\"%s\",\"mdns_host\":\"%s\","
+        "\"ssid\":\"%s\",\"rssi\":%d,"
+        "\"page_url\":\"http://%s/\",\"page_host_url\":\"http://%s.local/\","
+        "\"mjpeg_url\":\"http://%s/stream\"}",
+        s_ip_str, s_host_str, s_ap_mode ? "AP" : "STA",
+        c.detect_enable ? "true" : "false",
+        c.face_enable ? "true" : "false",
+        c.person_enable ? "true" : "false",
+        (double)c.threshold, (double)c.face_threshold, (double)c.person_threshold,
+        (unsigned)c.period_ms, (unsigned)c.cooldown_ms, (unsigned)c.log_ms,
+        (unsigned)c.confirm_count,
+        c.ble_enable ? "true" : "false", c.trigger, c.custom_text,
+        c.ap_ssid, c.ap_password[0] ? "true" : "false",
+        c.net_dhcp ? "true" : "false", c.net_ip, c.net_mask, c.net_gw,
+        c.net_dns, c.mdns_host,
+        stream_server_get_target_ssid(), stream_server_get_rssi(),
+        s_ip_str, s_host_str, s_ip_str);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_send(req, buf, len);
+}
+
 /* ------------------------------ Wi-Fi 与 HTTP 启动 ------------------------------ */
 
 /* 把 ESP-IDF 的断开原因码翻译成人话，直接回答"密码对不对" */
@@ -845,13 +885,15 @@ static esp_err_t wifi_start(void)
     if (wifi_start_sta() == ESP_OK) {
         ESP_LOGI(TAG, "网络就绪(STA): 局域网访问 http://%s/ 或 http://%s.local/", s_ip_str, s_host_str);
         mdns_start();
-        llmnr_start();   /* 让 Windows 也能直接敲 http://%s/ 这种主机名 */
+        llmnr_start();      /* 让 Windows 也能直接敲 http://%s/ 这种主机名 */
+        discovery_start();  /* UDP 8099 广播：上位机不用知道 IP 也能搜到本机 */
         return ESP_OK;
     }
 
     /* 回落: 自己开热点 */
     ESP_LOGW(TAG, "改用 AP 模式");
     ESP_RETURN_ON_ERROR(wifi_start_ap(), TAG, "启动 AP 失败");
+    discovery_start();      /* AP 模式下同样支持发现（连上板子热点即可） */
     return ESP_OK;
 }
 
@@ -968,6 +1010,7 @@ esp_err_t stream_server_start(void)
         { .uri = "/stream",    .method = HTTP_GET, .handler = stream_get,   .user_ctx = NULL },
         { .uri = "/snapshot",  .method = HTTP_GET, .handler = snapshot_get, .user_ctx = NULL },
         { .uri = "/api/info",  .method = HTTP_GET, .handler = info_get,     .user_ctx = NULL },
+        { .uri = "/api/config", .method = HTTP_GET, .handler = config_get,  .user_ctx = NULL },
         { .uri = "/raw.yuv",   .method = HTTP_GET, .handler = raw_get,      .user_ctx = NULL },
         { .uri = "/api/testpat", .method = HTTP_GET, .handler = testpat_get, .user_ctx = NULL },
         { .uri = "/api/enctest", .method = HTTP_GET, .handler = enctest_get, .user_ctx = NULL },

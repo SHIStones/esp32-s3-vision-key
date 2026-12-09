@@ -491,3 +491,43 @@ powershell -ExecutionPolicy Bypass -File package.ps1
 `{"cmd":"get"}` 的 `config` 增加 `net_dhcp / net_ip / net_mask / net_gw / net_dns / mdns_host`；
 `status` 增加 `host / page_host_url / mjpeg_host_url / net_dhcp`，原有 `ip / page_url / mjpeg_url` 保留，
 老版本上位机仍可用。
+
+### 10.5 不插串口也能找到设备（UDP 广播，0.7.0 起）
+
+不知道板子这次拿到什么 IP、手上又没插串口线时，上位机点「搜索设备」即可。
+
+- 板子：UDP **8099** 广播应答。收到以 `VISION` 开头的报文就回一条 JSON
+  （`ip / host / mode / dhcp / ssid / rssi / fw`），AP 模式同样响应该端口的探测。
+- 上位机：向 `255.255.255.255` 与各网卡的子网广播地址各发一次 `VISION?`，收集 2 秒内的应答；
+  只找到一台就直接用，多台弹选框让用户挑。选中后把域名与 IP 一起填进「实时画面」链接。
+
+实测回包（STA 模式）：
+
+```json
+{"evt":"discover","dev":"esp32-s3-vision","fw":"0.7.0","ip":"192.168.124.50",
+ "host":"esp32cam","mode":"STA","dhcp":false,"ssid":"2901","rssi":-52,"port":80}
+```
+
+之所以用广播而不是 mDNS 组播：不少路由器丢客户端之间的组播，装了代理 TUN 的电脑更是发不出去
+（这台机器上就复现过），而广播报文能穿过去。
+
+### 10.6 远程读配置：`GET /api/config`
+
+浏览器直接打开 `http://<ip>/api/config` 或 `http://esp32cam/api/config`，返回当前生效的配置
+（阈值、周期、动作、AP 名称、地址方式、域名等），**不返回热点密码明文**，只给 `ap_has_password`：
+
+```json
+{"evt":"config","ip":"192.168.124.50","host":"esp32cam","mode":"STA",
+ "detect_enable":true,"face_enable":true,"person_enable":true,
+ "threshold":0.60,"face_threshold":0.60,"person_threshold":0.68,
+ "period_ms":50,"cooldown_ms":1000,"log_ms":500,"confirm_count":1,
+ "ble_enable":true,"trigger":"win_d","custom_text":"Hi 2026!",
+ "ap_ssid":"2901","ap_has_password":true,
+ "net_dhcp":false,"net_ip":"192.168.124.50","net_mask":"255.255.255.0",
+ "net_gw":"192.168.124.1","net_dns":"223.5.5.5","mdns_host":"esp32cam",
+ "ssid":"2901","rssi":-52,
+ "page_url":"http://192.168.124.50/","page_host_url":"http://esp32cam.local/",
+ "mjpeg_url":"http://192.168.124.50/stream"}
+```
+
+配合 `GET /api/info`（帧率、丢帧、堆占用）就能在别的机器上做只读巡检，不需要装上位机。

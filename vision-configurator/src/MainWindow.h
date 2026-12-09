@@ -41,6 +41,7 @@ private slots:
     void sendSet();
     void sendTriggerTest();
     void sendFactoryReset();
+    void discoverDevices();   /* UDP 8099 广播：不知道 IP 也能把设备搜出来 */
 
 private:
     // 界面搭建
@@ -97,6 +98,8 @@ private:
     QLineEdit   *m_netGwEdit      = nullptr;
     QLineEdit   *m_netDnsEdit     = nullptr;
     QLineEdit   *m_mdnsHostEdit   = nullptr;
+    QPushButton *m_discoverBtn    = nullptr;   /* 搜索设备：UDP 广播，不用知道板子 IP */
+    QLabel      *m_discoverLabel  = nullptr;   /* 搜索结果显示在这里 */
     QComboBox   *m_triggerCombo  = nullptr;
     QComboBox   *m_customModCombo = nullptr;
     QComboBox   *m_customKeyCombo = nullptr;
