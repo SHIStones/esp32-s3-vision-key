@@ -11,6 +11,8 @@ vision-configurator/*.qmake.stash
 vision-configurator/Makefile
 vision-configurator/Makefile.Debug
 vision-configurator/Makefile.Release
+# qmake 依据 RC_ICONS 自动生成，写的是本机绝对路径，不入库
+vision-configurator/VisionConfigurator_resource.rc
 
 # ---- 分发包（由打包脚本生成，不入库）----
 dist/
@@ -26,3 +28,9 @@ logs/
 *.suo
 Thumbs.db
 *.log
+# 图标生成用的 2.4MB 原图，只保留 app.ico 与 make_icon.py
+vision-configurator/assets/logo_src.png
+# 图标中间产物与本地截图脚本（含本机绝对路径）
+vision-configurator/assets/app_icon_1024.png
+vision-configurator/assets/icon_preview.png
+tools/shot_running_app.ps1

@@ -572,3 +572,16 @@ powershell -ExecutionPolicy Bypass -File package.ps1
 - 顺手修掉一个老问题：本工程注册 13 个 HTTP 接口，IDF 默认只给 8 个槽位，之前
   `/api/pair`、`/api/enc` 等一律注册失败（日志里有 `ESP_ERR_HTTPD_HANDLERS_FULL`），
   现在把 `max_uri_handlers` 提到 16，全部接口可用。
+### 10.10 程序图标与版本信息（0.9.1 起）
+
+上位机不再是默认的空白窗口图标：
+
+- `vision-configurator/assets/app.ico`：深蓝底板 + 相机光圈 + 黄色闪电（视觉识别 → 命中触发），
+  含 16/20/24/32/40/48/64/96/128/256 十个尺寸，小尺寸单独重采样并提对比度。
+- 可执行文件图标与属性面板信息由 `.pro` 的 `RC_ICONS`、`QMAKE_TARGET_COMPANY/PRODUCT/DESCRIPTION/COPYRIGHT` 提供；
+  窗口标题栏图标通过 `resources.qrc` 编译进 exe（`main.cpp` 里 `setWindowIcon(":/app.ico")`），绿色包拷走也不丢。
+- 想换图：改 `assets/make_icon.py` 里的原图重跑脚本，或用同名 ico 覆盖。
+
+> 注意：`vision-configurator/VisionConfigurator_resource.rc` 是 **qmake 按 `TARGET` 名字自动生成的文件**，
+> 每次 qmake 都会按 `VERSION` 与 `RC_ICONS` 重写，手改无效（而且生成内容含本机绝对路径）。
+> 这个文件已从版本库移除并加入 `.gitignore`，不要再手动编辑它。

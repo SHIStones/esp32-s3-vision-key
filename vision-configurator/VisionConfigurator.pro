@@ -7,14 +7,16 @@ msvc:QMAKE_CXXFLAGS += /utf-8
 
 TEMPLATE = app
 TARGET = VisionConfigurator
-VERSION = 0.9.0
-DEFINES += APP_VERSION=\\\"0.9.0\\\"
+VERSION = 0.9.1
+DEFINES += APP_VERSION=\\\"0.9.1\\\"
 
 DESTDIR = $$PWD/build/bin
 OBJECTS_DIR = $$PWD/build/obj
 MOC_DIR = $$PWD/build/moc
 UI_DIR = $$PWD/build/ui
 INCLUDEPATH += $$PWD/src
+
+RESOURCES += resources.qrc
 
 SOURCES += \
     src/main.cpp \
@@ -28,3 +30,10 @@ HEADERS += \
     src/SettingsRepository.h \
     src/SerialWorker.h \
     src/MainWindow.h
+# Windows 可执行文件图标与版本资源（qmake 会自动生成 <TARGET>_resource.rc，
+# 手动改那个文件每次 qmake 都会被覆盖，必须走这些变量）
+RC_ICONS = assets/app.ico
+QMAKE_TARGET_COMPANY = SHIStones
+QMAKE_TARGET_PRODUCT = VisionConfigurator
+QMAKE_TARGET_DESCRIPTION = ESP32-S3 Vision Trigger Configurator
+QMAKE_TARGET_COPYRIGHT = MIT License

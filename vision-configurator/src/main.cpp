@@ -1,5 +1,6 @@
 #include <QApplication>
 #include <QCoreApplication>
+#include <QIcon>
 #if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
 #include <QGuiApplication>
 #endif
@@ -19,6 +20,7 @@ int main(int argc, char *argv[]) {
     QApplication application(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("VisionLink"));
     QCoreApplication::setApplicationName(QStringLiteral("VisionConfigurator"));
+    application.setWindowIcon(QIcon(QStringLiteral(":/app.ico")));
 
     AppStyle::apply(&application);
 

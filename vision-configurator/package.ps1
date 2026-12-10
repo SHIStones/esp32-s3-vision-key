@@ -7,7 +7,8 @@ $ErrorActionPreference = 'Stop'
 
 $projDir  = $PSScriptRoot
 $qtBin    = if ($env:QTDIR) { Join-Path $env:QTDIR 'bin' } else { 'C:\Qt\5.15.2\msvc2019_64\bin' }
-$ver      = '0.9.0'
+$ver      = (Select-String -LiteralPath (Join-Path $projDir 'VisionConfigurator.pro') -Pattern '(?m)^\s*VERSION\s*=\s*([0-9][0-9.]*)').Matches[0].Groups[1].Value
+if (-not $ver) { throw 'VisionConfigurator.pro 里没找到 VERSION' }
 $distRoot = Join-Path $projDir '..\dist'
 $stage    = Join-Path $distRoot 'VisionConfigurator'
 $zip      = Join-Path $distRoot "VisionConfigurator-$ver-win-x64.zip"
