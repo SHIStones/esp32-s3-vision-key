@@ -10,9 +10,16 @@ HTTP 输出 MJPEG 视频流与单张快照。
 esp32-s3-vision-key/
 ├─ 使用说明.md                        ← 先看这个：怎么编译、怎么烧写、怎么运行
 ├─ README.md                          本文件（技术细节 / 协议 / 实测数据）
-├─ SCH_Schematic1_2026-12-05.pdf     原理图（2 页）
-├─ BOM_Board1_Schematic1_2026-12-05.xlsx
-├─ OV2640 摄像头引脚定义.png
+├─ LICENSE                            MIT
+│
+├─ docs/                             资料（不含代码）
+│  ├─ hardware/                      硬件资料
+│  │  ├─ SCH_Schematic1_2026-12-05.pdf          原理图（2 页）
+│  │  ├─ BOM_Board1_Schematic1_2026-12-05.xlsx  物料清单
+│  │  └─ OV2640 摄像头引脚定义.png               摄像头 24pin 定义
+│  └─ images/                        实拍样张
+│     ├─ snapshot_final.jpg          成品画质（640×480）
+│     └─ snapshot_fixed.jpg          调试中期对比（320×240）
 │
 ├─ esp32-firmware/                   【ESP32 固件】ESP-IDF v6.1 工程
 │  ├─ CMakeLists.txt
@@ -27,7 +34,7 @@ esp32-s3-vision-key/
 │  │  ├─ status_led.c / .h           IO5 状态灯、IO6 触发灯
 │  │  └─ log_ring.c / .h             网络日志环形缓冲
 │  └─ build/                         ← 编译产物（固件 bin / elf / map 都在这里）
-│     └─ esp32s3_camera.bin          可烧写固件
+│     └─ serialink_camera.bin        可烧写固件
 │
 ├─ host-software/                    【上位机】Qt 5.15 / MSVC 工程
 │  ├─ VisionConfigurator.pro         qmake 工程（版本号唯一来源）
@@ -42,7 +49,6 @@ esp32-s3-vision-key/
 │     └─ VisionConfigurator-<ver>-win-x64.zip
 │
 ├─ tools/                            局域网抓图 / 推流自检脚本（Python）
-├─ snapshot_final.jpg                实拍样张
 └─ （本地 logs/、backup/ 不入库，见 .gitignore）
 ```
 
