@@ -19,7 +19,7 @@ int main(int argc, char *argv[]) {
 
     QApplication application(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("VisionLink"));
-    QCoreApplication::setApplicationName(QStringLiteral("VisionConfigurator"));
+    QCoreApplication::setApplicationName(QStringLiteral("VisionHookTool"));
     application.setWindowIcon(QIcon(QStringLiteral(":/app.ico")));
 
     AppStyle::apply(&application);

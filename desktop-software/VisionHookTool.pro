@@ -1,4 +1,4 @@
-# VisionConfigurator 上位机工程（Qt 5.15.2 + qmake + C++17）。
+# VisionHookTool 上位机工程（Qt 5.15.2 + qmake + C++17）。
 # 技术栈对齐 SerialLink：widgets + serialport，串口 JSON 行协议配置 ESP32-S3 视觉触发固件。
 
 QT += core gui widgets serialport network
@@ -6,9 +6,9 @@ CONFIG += c++17 release
 msvc:QMAKE_CXXFLAGS += /utf-8
 
 TEMPLATE = app
-TARGET = VisionConfigurator
-VERSION = 0.9.1
-DEFINES += APP_VERSION=\\\"0.9.1\\\"
+TARGET = VisionHookTool
+VERSION = 0.9.2
+DEFINES += APP_VERSION=\\\"0.9.2\\\"
 
 DESTDIR = $$PWD/build/bin
 OBJECTS_DIR = $$PWD/build/obj
@@ -34,6 +34,6 @@ HEADERS += \
 # 手动改那个文件每次 qmake 都会被覆盖，必须走这些变量）
 RC_ICONS = assets/app.ico
 QMAKE_TARGET_COMPANY = SHIStones
-QMAKE_TARGET_PRODUCT = VisionConfigurator
-QMAKE_TARGET_DESCRIPTION = ESP32-S3 Vision Trigger Configurator
+QMAKE_TARGET_PRODUCT = VisionHookTool
+QMAKE_TARGET_DESCRIPTION = VisionHookTool - ESP32-S3 Vision Trigger Configurator
 QMAKE_TARGET_COPYRIGHT = MIT License

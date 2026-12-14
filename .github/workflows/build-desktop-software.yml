@@ -1,36 +1,36 @@
-name: Build VisionConfigurator
+name: Build VisionHookTool (desktop)
 
-# 上位机（Qt 5.15 / qmake / MSVC）Windows 绿色包构建。
+# 上位机 VisionHookTool（Qt 5.15 / qmake / MSVC）Windows 绿色包构建。
 # 固件依赖 ESP-IDF v6.1 与真机硬件，不在云端 CI 内编译。
 
 on:
   push:
     branches: [main]
     paths:
-      - 'host-software/**'
+      - 'desktop-software/**'
       - '.github/workflows/**'
   pull_request:
     branches: [main]
   workflow_dispatch:
 
 jobs:
-  build-vision-configurator:
+  build-desktop-software:
     runs-on: windows-2022
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      # 版本号只从 VisionConfigurator.pro 读一处，避免 zip 名 / artifact 名 / 包内说明各写一份后走偏
+      # 版本号只从 VisionHookTool.pro 读一处，避免 zip 名 / artifact 名 / 包内说明各写一份后走偏
       - name: Resolve version
         id: ver
         shell: pwsh
         run: |
-          $pro = Join-Path '${{ github.workspace }}' 'host-software\VisionConfigurator.pro'
+          $pro = Join-Path '${{ github.workspace }}' 'desktop-software\VisionHookTool.pro'
           $txt = Get-Content -LiteralPath $pro -Raw
           if ($txt -match '(?m)^\s*VERSION\s*=\s*([0-9][0-9.]*)') {
               $v = $Matches[1]
           } else {
-              throw "VisionConfigurator.pro 里没找到 VERSION"
+              throw "VisionHookTool.pro 里没找到 VERSION"
           }
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Version: $v"
@@ -47,9 +47,9 @@ jobs:
 
       - name: qmake + nmake release
         shell: cmd
-        working-directory: host-software
+        working-directory: desktop-software
         run: |
-          qmake VisionConfigurator.pro
+          qmake VisionHookTool.pro
           nmake release
 
       - name: Assemble portable package
@@ -58,13 +58,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $root = '${{ github.workspace }}'
           $ver  = '${{ steps.ver.outputs.version }}'
-          $bin  = Join-Path $root 'host-software\build\bin'
-          $stage = Join-Path $root 'host-software\dist\VisionConfigurator'
-          $zip   = Join-Path $root "host-software\dist\VisionConfigurator-$ver-win-x64.zip"
+          $bin  = Join-Path $root 'desktop-software\build\bin'
+          $stage = Join-Path $root 'desktop-software\dist\VisionHookTool'
+          $zip   = Join-Path $root "desktop-software\dist\VisionHookTool-$ver-win-x64.zip"
 
           $wdeploy = (Get-Command windeployqt -ErrorAction SilentlyContinue).Source
           if (-not $wdeploy -and $env:QT_ROOT) { $wdeploy = Join-Path $env:QT_ROOT 'bin\windeployqt.exe' }
-          & $wdeploy --release --no-translations --no-system-d3d-compiler --no-opengl-sw (Join-Path $bin 'VisionConfigurator.exe')
+          & $wdeploy --release --no-translations --no-system-d3d-compiler --no-opengl-sw (Join-Path $bin 'VisionHookTool.exe')
 
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -84,7 +84,7 @@ jobs:
               Write-Warning 'VC CRT mergeable dir not found; artifact may miss runtime DLLs'
           }
 
-          $readme = "VisionConfigurator $ver - ESP32-S3 vision trigger configurator (Windows x64 portable). Requires Windows 10/11 x64; no Qt or VC++ Redist install needed. Launch VisionConfigurator.exe. Serial default COM3, 115200 8N1."
+          $readme = "VisionHookTool $ver - ESP32-S3 vision trigger configurator (Windows x64 portable). Requires Windows 10/11 x64; no Qt or VC++ Redist install needed. Launch VisionHookTool.exe. Serial default COM3, 115200 8N1."
           Set-Content -Encoding UTF8 (Join-Path $stage 'README.txt') $readme
 
           if (Test-Path $zip) { Remove-Item $zip -Force }
@@ -94,6 +94,6 @@ jobs:
       - name: Upload portable package
         uses: actions/upload-artifact@v4
         with:
-          name: VisionConfigurator-${{ steps.ver.outputs.version }}-win-x64
-          path: host-software/dist/VisionConfigurator-${{ steps.ver.outputs.version }}-win-x64.zip
+          name: VisionHookTool-${{ steps.ver.outputs.version }}-win-x64
+          path: desktop-software/dist/VisionHookTool-${{ steps.ver.outputs.version }}-win-x64.zip
           retention-days: 14

@@ -1,5 +1,5 @@
 @echo off
-rem VisionConfigurator local build: auto-detect Visual Studio + Qt 5.15.2, then qmake + nmake (release).
+rem VisionHookTool local build: auto-detect Visual Studio + Qt 5.15.2, then qmake + nmake (release).
 rem Optional overrides:
 rem   set QTDIR=C:\Qt\5.15.2\msvc2019_64     (Qt kit that provides bin\qmake.exe)
 setlocal
@@ -38,7 +38,7 @@ if errorlevel 1 (
 )
 
 cd /d "%~dp0"
-"%QTDIR%\bin\qmake.exe" VisionConfigurator.pro -spec win32-msvc CONFIG+=release
+"%QTDIR%\bin\qmake.exe" VisionHookTool.pro -spec win32-msvc CONFIG+=release
 if errorlevel 1 (
   echo [ERROR] qmake failed.
   exit /b 1

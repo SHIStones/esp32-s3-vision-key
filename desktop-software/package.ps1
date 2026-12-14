@@ -1,25 +1,25 @@
 ﻿#Requires -Version 5.1
 # 打包上位机绿色免安装包（Windows x64，解压即跑，无需安装 Qt / VC++ Redist）。
-# 用法：在 host-software 目录下执行
+# 用法：在 desktop-software 目录下执行
 #   powershell -ExecutionPolicy Bypass -File package.ps1
-# 产物：dist\VisionConfigurator\（自包含目录）与 dist\VisionConfigurator-<ver>-win-x64.zip
-#       两个产物都留在 host-software\dist\ 里，与固件产物分开
+# 产物：dist\VisionHookTool\（自包含目录）与 dist\VisionHookTool-<ver>-win-x64.zip
+#       两个产物都留在 desktop-software\dist\ 里，与固件产物分开
 $ErrorActionPreference = 'Stop'
 
 $projDir  = $PSScriptRoot
 $qtBin    = if ($env:QTDIR) { Join-Path $env:QTDIR 'bin' } else { 'C:\Qt\5.15.2\msvc2019_64\bin' }
-$ver      = (Select-String -LiteralPath (Join-Path $projDir 'VisionConfigurator.pro') -Pattern '(?m)^\s*VERSION\s*=\s*([0-9][0-9.]*)').Matches[0].Groups[1].Value
-if (-not $ver) { throw 'VisionConfigurator.pro 里没找到 VERSION' }
+$ver      = (Select-String -LiteralPath (Join-Path $projDir 'VisionHookTool.pro') -Pattern '(?m)^\s*VERSION\s*=\s*([0-9][0-9.]*)').Matches[0].Groups[1].Value
+if (-not $ver) { throw 'VisionHookTool.pro 里没找到 VERSION' }
 $distRoot = Join-Path $projDir 'dist'
-$stage    = Join-Path $distRoot 'VisionConfigurator'
-$zip      = Join-Path $distRoot "VisionConfigurator-$ver-win-x64.zip"
+$stage    = Join-Path $distRoot 'VisionHookTool'
+$zip      = Join-Path $distRoot "VisionHookTool-$ver-win-x64.zip"
 
 # 1. 编译 release（内部加载 VS2019 环境、qmake、nmake）
 & cmd /c (Join-Path $projDir 'build.bat')
 if ($LASTEXITCODE -ne 0) { throw 'build.bat 编译失败' }
 
 # 2. windeployqt 收集 Qt 运行时与插件
-$exe = Join-Path $projDir 'build\bin\VisionConfigurator.exe'
+$exe = Join-Path $projDir 'build\bin\VisionHookTool.exe'
 & (Join-Path $qtBin 'windeployqt.exe') --release --no-translations --no-system-d3d-compiler --no-opengl-sw $exe
 if ($LASTEXITCODE -ne 0) { throw 'windeployqt 部署失败' }
 
@@ -53,10 +53,10 @@ foreach ($d in $crtDlls) {
 
 # 5. 包内使用说明
 $readme = @"
-VisionConfigurator $ver  —  ESP32-S3 视觉触发配置工具（Windows x64 绿色版）
+VisionHookTool $ver  —  ESP32-S3 视觉触发配置工具（Windows x64 绿色版）
 
 【运行要求】Windows 10 / 11 64 位，无需安装 Qt 或 VC++ 运行库。
-【启动】双击 VisionConfigurator.exe。
+【启动】双击 VisionHookTool.exe。
 【连接】设备通过 USB 串行/JTAG 接上电脑后，在左侧选择板子的串口号（如 COM3 / COM74，115200 8N1），点连接。
 【说明】
 - 本目录已内置 Qt5 运行时与 VC++ 运行库，可整体拷贝到其它电脑直接运行；请勿删除 platforms / styles / imageformats / iconengines 子目录。

@@ -36,17 +36,17 @@ esp32-s3-vision-key/
 │  └─ build/                         ← 编译产物（固件 bin / elf / map 都在这里）
 │     └─ serialink_camera.bin        可烧写固件
 │
-├─ host-software/                    【上位机】Qt 5.15 / MSVC 工程
-│  ├─ VisionConfigurator.pro         qmake 工程（版本号唯一来源）
+├─ desktop-software/                 【上位机 VisionHookTool】Qt 5.15 / MSVC 工程
+│  ├─ VisionHookTool.pro             qmake 工程（版本号唯一来源）
 │  ├─ build.bat                      本机 release 编译（自动探测 VS + Qt）
 │  ├─ package.ps1                    绿色免安装包（windeployqt + VC 运行库 + zip）
 │  ├─ assets/                        图标与生成脚本
 │  ├─ src/                           MainWindow / SerialWorker / SettingsRepository
 │  ├─ build/                         ← 编译产物
-│  │  └─ bin/VisionConfigurator.exe  可运行程序（需 Qt 环境）
+│  │  └─ bin/VisionHookTool.exe      可运行程序（需 Qt 环境）
 │  └─ dist/                          ← 打包产物（双击即用）
-│     ├─ VisionConfigurator/         自包含绿色目录
-│     └─ VisionConfigurator-<ver>-win-x64.zip
+│     ├─ VisionHookTool/             自包含绿色目录
+│     └─ VisionHookTool-<ver>-win-x64.zip
 │
 ├─ tools/                            局域网抓图 / 推流自检脚本（Python）
 └─ （本地 logs/、backup/ 不入库，见 .gitignore）
@@ -350,11 +350,11 @@ OV2640 320×240 YUYV → esp-dl 人脸/行人模型（钉在 CPU0）
    → BLE HID 键盘（7 字节报告）→ 电脑收到按键
 ```
 
-### 9.1 上位机 `host-software`（Qt 5.15 / MSVC2019）
+### 9.1 上位机 `desktop-software`（Qt 5.15 / MSVC2019）
 
 ```powershell
-cd host-software
-cmd /c build.bat          # 产物 build\bin\VisionConfigurator.exe
+cd desktop-software
+cmd /c build.bat          # 产物 build\bin\VisionHookTool.exe
 ```
 
 界面**左右分栏**：左侧参数（串口连接 / 检测与触发配置 / 热点 / 设备状态，可滚动），右侧固定日志栏。
@@ -443,18 +443,18 @@ cmd /c build.bat          # 产物 build\bin\VisionConfigurator.exe
 
 ### 9.6 绿色免安装包（Windows x64）
 
-`host-software/package.ps1` 在编译后用 `windeployqt` 收集 Qt5 运行时与插件，并补上
+`desktop-software/package.ps1` 在编译后用 `windeployqt` 收集 Qt5 运行时与插件，并补上
 VC++ 可合并运行库（mergeable CRT），打成自包含目录与 zip：
 
 ```powershell
-cd host-software
+cd desktop-software
 powershell -ExecutionPolicy Bypass -File package.ps1
-# 产物：..\dist\VisionConfigurator\            自包含目录，解压即跑
-#       ..\dist\VisionConfigurator-<ver>-win-x64.zip
+# 产物：dist\VisionHookTool\            自包含目录，解压即跑
+#       dist\VisionHookTool-<ver>-win-x64.zip
 ```
 
 目标机为 Windows 10/11 64 位，**无需另装 Qt 或 VC++ Redist**；整目录拷贝到其它电脑双击
-`VisionConfigurator.exe` 即可，`platforms / styles / imageformats / iconengines` 子目录不能删。
+`VisionHookTool.exe` 即可，`platforms / styles / imageformats / iconengines` 子目录不能删。
 
 ### 9.7 CI（GitHub Actions）
 
@@ -595,12 +595,21 @@ powershell -ExecutionPolicy Bypass -File package.ps1
 
 上位机不再是默认的空白窗口图标：
 
-- `host-software/assets/app.ico`：深蓝底板 + 相机光圈 + 黄色闪电（视觉识别 → 命中触发），
+- `desktop-software/assets/app.ico`：深蓝底板 + 相机光圈 + 黄色闪电（视觉识别 → 命中触发），
   含 16/20/24/32/40/48/64/96/128/256 十个尺寸，小尺寸单独重采样并提对比度。
 - 可执行文件图标与属性面板信息由 `.pro` 的 `RC_ICONS`、`QMAKE_TARGET_COMPANY/PRODUCT/DESCRIPTION/COPYRIGHT` 提供；
   窗口标题栏图标通过 `resources.qrc` 编译进 exe（`main.cpp` 里 `setWindowIcon(":/app.ico")`），绿色包拷走也不丢。
 - 想换图：改 `assets/make_icon.py` 里的原图重跑脚本，或用同名 ico 覆盖。
 
-> 注意：`host-software/VisionConfigurator_resource.rc` 是 **qmake 按 `TARGET` 名字自动生成的文件**，
-> 每次 qmake 都会按 `VERSION` 与 `RC_ICONS` 重写，手改无效（而且生成内容含本机绝对路径）。
+> 注意：`desktop-software/VisionHookTool_resource.rc` 是 **qmake 按 `TARGET` 名字自动生成的文件**，
+> 每次 qmake 都会按 `VERSION` 与 `RC_ICONS` 重写，手改无效（而且生成内容带本机绝对路径）。
 > 这个文件已从版本库移除并加入 `.gitignore`，不要再手动编辑它。
+
+### 10.11 改名 VisionHookTool（0.9.2 起）
+
+- 上位机工程目录 `host-software/` 正名为 `desktop-software/`，和 `esp32-firmware/` 一对，
+  从名字就能看出谁是电脑端、谁是板子端。
+- 程序名由「ESP32-S3 视觉触发配置工具」改为 **VisionHookTool**：`TARGET`、窗口标题、
+  `setApplicationName`、exe 名、绿色包目录名、zip 名（`VisionHookTool-<ver>-win-x64.zip`）、
+  CI artifact 名全部跟着改，避免出现「叫这个名字、产物叫那个名字」的两套叫法。
+- 工程文件同步改名为 `VisionHookTool.pro`，`package.ps1` 与 CI 都按这个文件名读 `VERSION`。

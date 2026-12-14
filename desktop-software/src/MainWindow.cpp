@@ -110,7 +110,7 @@ void MainWindow::buildUi() {
     root->addWidget(scroll, 0);
     root->addWidget(logGroup, 1);
 
-    setWindowTitle(QStringLiteral("ESP32-S3 视觉触发配置工具"));
+    setWindowTitle(QStringLiteral("VisionHookTool"));
     /* 高 DPI 下按逻辑像素布局：给足最小尺寸，避免控件被裁切 */
     setMinimumSize(1290, 720);
     resize(1330, 760);

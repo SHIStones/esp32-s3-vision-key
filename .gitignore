@@ -1,7 +1,7 @@
 # ---- 项目结构（0.9.2 起）----
 #   esp32-firmware/   ESP-IDF 固件工程 + 编译产物
-#   host-software/    Qt5 上位机工程 + 编译产物 + 打包产物（dist/）
-# 根目录只放文档、原理图/BOM 与公共脚本。
+#   desktop-software/  Qt5 上位机 VisionHookTool + 编译产物 + 打包产物（dist/）
+# 根目录只放三份文档；原理图/BOM 在 docs/hardware/，样张在 docs/images/。
 
 # ---- ESP-IDF 构建产物（由 idf.py reconfigure 重新生成）----
 esp32-firmware/build/
@@ -9,18 +9,18 @@ esp32-firmware/managed_components/
 esp32-firmware/sdkconfig
 
 # ---- Qt / qmake 构建产物 ----
-host-software/build/
-host-software/debug/
-host-software/release/
-host-software/*.qmake.stash
-host-software/Makefile
-host-software/Makefile.Debug
-host-software/Makefile.Release
+desktop-software/build/
+desktop-software/debug/
+desktop-software/release/
+desktop-software/*.qmake.stash
+desktop-software/Makefile
+desktop-software/Makefile.Debug
+desktop-software/Makefile.Release
 # qmake 依据 RC_ICONS 自动生成，写的是本机绝对路径，不入库
-host-software/VisionConfigurator_resource.rc
+desktop-software/VisionHookTool_resource.rc
 
-# ---- 上位机分发包（由 host-software/package.ps1 生成）----
-host-software/dist/
+# ---- 上位机分发包（由 desktop-software/package.ps1 生成）----
+desktop-software/dist/
 
 # ---- 本地固件备份与调试日志/截图 ----
 backup/*.bin
@@ -34,8 +34,8 @@ logs/
 Thumbs.db
 *.log
 # 图标生成用的 2.4MB 原图，只保留 app.ico 与 make_icon.py
-host-software/assets/logo_src.png
+desktop-software/assets/logo_src.png
 # 图标中间产物与本地截图脚本（含本机绝对路径）
-host-software/assets/app_icon_1024.png
-host-software/assets/icon_preview.png
+desktop-software/assets/app_icon_1024.png
+desktop-software/assets/icon_preview.png
 tools/shot_running_app.ps1
