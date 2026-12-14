@@ -1,15 +1,16 @@
 ﻿#Requires -Version 5.1
 # 打包上位机绿色免安装包（Windows x64，解压即跑，无需安装 Qt / VC++ Redist）。
-# 用法：在 vision-configurator 目录下执行
+# 用法：在 host-software 目录下执行
 #   powershell -ExecutionPolicy Bypass -File package.ps1
-# 产物：..\dist\VisionConfigurator\（自包含目录）与 ..\dist\VisionConfigurator-<ver>-win-x64.zip
+# 产物：dist\VisionConfigurator\（自包含目录）与 dist\VisionConfigurator-<ver>-win-x64.zip
+#       两个产物都留在 host-software\dist\ 里，与固件产物分开
 $ErrorActionPreference = 'Stop'
 
 $projDir  = $PSScriptRoot
 $qtBin    = if ($env:QTDIR) { Join-Path $env:QTDIR 'bin' } else { 'C:\Qt\5.15.2\msvc2019_64\bin' }
 $ver      = (Select-String -LiteralPath (Join-Path $projDir 'VisionConfigurator.pro') -Pattern '(?m)^\s*VERSION\s*=\s*([0-9][0-9.]*)').Matches[0].Groups[1].Value
 if (-not $ver) { throw 'VisionConfigurator.pro 里没找到 VERSION' }
-$distRoot = Join-Path $projDir '..\dist'
+$distRoot = Join-Path $projDir 'dist'
 $stage    = Join-Path $distRoot 'VisionConfigurator'
 $zip      = Join-Path $distRoot "VisionConfigurator-$ver-win-x64.zip"
 

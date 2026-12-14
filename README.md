@@ -4,33 +4,46 @@
 接口驱动 **OV2640**，采集 YUV422 后在片上编码成 JPEG，通过 Wi-Fi（STA 连家里路由器）+
 HTTP 输出 MJPEG 视频流与单张快照。
 
+两个子工程、各自产物、根目录只放文档——照这个结构找东西就行：
+
 ```
-ESP32_Camera/
+esp32-s3-vision-key/
+├─ 使用说明.md                        ← 先看这个：怎么编译、怎么烧写、怎么运行
+├─ README.md                          本文件（技术细节 / 协议 / 实测数据）
 ├─ SCH_Schematic1_2026-12-05.pdf     原理图（2 页）
 ├─ BOM_Board1_Schematic1_2026-12-05.xlsx
 ├─ OV2640 摄像头引脚定义.png
-├─ firmware/                         固件工程（ESP-IDF v6.1）
+│
+├─ esp32-firmware/                   【ESP32 固件】ESP-IDF v6.1 工程
 │  ├─ CMakeLists.txt
 │  ├─ sdkconfig.defaults
-│  ├─ build.ps1                      一键编译/烧写脚本（自动定位本机 IDF）
-│  └─ main/
-│     ├─ Kconfig.projbuild           路由器账号 / 分辨率 / 帧率 / JPEG 质量等
-│     ├─ camera_pins.h               摄像头 <-> GPIO 连接表
-│     ├─ camera.h / camera.c        OV2640 + DVP 采集 + 片上 JPEG 编码
-│     ├─ stream_server.h / .c        Wi-Fi(STA/AP) + HTTP（/, /stream, /snapshot, /api/info）
-│     └─ main.c                      启动、上电自检、状态打印
-├─ vision-configurator/              Qt5 上位机（串口配置 / 状态 / 日志）
-│  ├─ VisionConfigurator.pro         qmake 工程
-│  ├─ build.bat                      本机 release 编译脚本（VS2019/2022 + Qt 5.15.2，自动探测路径）
-│  ├─ package.ps1                    绿色免安装包打包脚本（windeployqt + VC 运行库 + zip）
-│  └─ src/                           MainWindow / SerialWorker / SettingsRepository 等
-├─ tools/
-│  ├─ snapshot.py                    抓一张 JPEG
-│  ├─ mjpeg_client.py                收 MJPEG 流并统计帧率
-│  ├─ mock_stream_server.py          离线 mock 服务（不接板子也能验证工具）
-│  └─ selftest.py                    工具链自检（起 mock + 校验四个接口）
+│  ├─ build.ps1                      一键编译/烧写（build / flash / monitor / clean）
+│  ├─ main/
+│  │  ├─ Kconfig.projbuild           路由器账号 / 分辨率 / 帧率 / JPEG 质量 / 指示灯 GPIO
+│  │  ├─ camera_pins.h               摄像头 <-> GPIO 连接表
+│  │  ├─ camera.c / .h               OV2640 + DVP 采集 + 片上 JPEG 编码
+│  │  ├─ stream_server.c / .h        Wi-Fi(STA/AP) + HTTP + /api/*
+│  │  ├─ detect_task.cpp             人脸 / 人体检测 + BLE HID 触发
+│  │  ├─ status_led.c / .h           IO5 状态灯、IO6 触发灯
+│  │  └─ log_ring.c / .h             网络日志环形缓冲
+│  └─ build/                         ← 编译产物（固件 bin / elf / map 都在这里）
+│     └─ esp32s3_camera.bin          可烧写固件
+│
+├─ host-software/                    【上位机】Qt 5.15 / MSVC 工程
+│  ├─ VisionConfigurator.pro         qmake 工程（版本号唯一来源）
+│  ├─ build.bat                      本机 release 编译（自动探测 VS + Qt）
+│  ├─ package.ps1                    绿色免安装包（windeployqt + VC 运行库 + zip）
+│  ├─ assets/                        图标与生成脚本
+│  ├─ src/                           MainWindow / SerialWorker / SettingsRepository
+│  ├─ build/                         ← 编译产物
+│  │  └─ bin/VisionConfigurator.exe  可运行程序（需 Qt 环境）
+│  └─ dist/                          ← 打包产物（双击即用）
+│     ├─ VisionConfigurator/         自包含绿色目录
+│     └─ VisionConfigurator-<ver>-win-x64.zip
+│
+├─ tools/                            局域网抓图 / 推流自检脚本（Python）
 ├─ snapshot_final.jpg                实拍样张
-└─ （本地 `logs/` 调试日志、`backup/` flash 备份不入库，见 .gitignore）
+└─ （本地 logs/、backup/ 不入库，见 .gitignore）
 ```
 
 ## 一、硬件连接（来自原理图 P1 + BOM）
@@ -331,10 +344,10 @@ OV2640 320×240 YUYV → esp-dl 人脸/行人模型（钉在 CPU0）
    → BLE HID 键盘（7 字节报告）→ 电脑收到按键
 ```
 
-### 9.1 上位机 `vision-configurator`（Qt 5.15 / MSVC2019）
+### 9.1 上位机 `host-software`（Qt 5.15 / MSVC2019）
 
 ```powershell
-cd vision-configurator
+cd host-software
 cmd /c build.bat          # 产物 build\bin\VisionConfigurator.exe
 ```
 
@@ -424,11 +437,11 @@ cmd /c build.bat          # 产物 build\bin\VisionConfigurator.exe
 
 ### 9.6 绿色免安装包（Windows x64）
 
-`vision-configurator/package.ps1` 在编译后用 `windeployqt` 收集 Qt5 运行时与插件，并补上
+`host-software/package.ps1` 在编译后用 `windeployqt` 收集 Qt5 运行时与插件，并补上
 VC++ 可合并运行库（mergeable CRT），打成自包含目录与 zip：
 
 ```powershell
-cd vision-configurator
+cd host-software
 powershell -ExecutionPolicy Bypass -File package.ps1
 # 产物：..\dist\VisionConfigurator\            自包含目录，解压即跑
 #       ..\dist\VisionConfigurator-<ver>-win-x64.zip
@@ -576,12 +589,12 @@ powershell -ExecutionPolicy Bypass -File package.ps1
 
 上位机不再是默认的空白窗口图标：
 
-- `vision-configurator/assets/app.ico`：深蓝底板 + 相机光圈 + 黄色闪电（视觉识别 → 命中触发），
+- `host-software/assets/app.ico`：深蓝底板 + 相机光圈 + 黄色闪电（视觉识别 → 命中触发），
   含 16/20/24/32/40/48/64/96/128/256 十个尺寸，小尺寸单独重采样并提对比度。
 - 可执行文件图标与属性面板信息由 `.pro` 的 `RC_ICONS`、`QMAKE_TARGET_COMPANY/PRODUCT/DESCRIPTION/COPYRIGHT` 提供；
   窗口标题栏图标通过 `resources.qrc` 编译进 exe（`main.cpp` 里 `setWindowIcon(":/app.ico")`），绿色包拷走也不丢。
 - 想换图：改 `assets/make_icon.py` 里的原图重跑脚本，或用同名 ico 覆盖。
 
-> 注意：`vision-configurator/VisionConfigurator_resource.rc` 是 **qmake 按 `TARGET` 名字自动生成的文件**，
+> 注意：`host-software/VisionConfigurator_resource.rc` 是 **qmake 按 `TARGET` 名字自动生成的文件**，
 > 每次 qmake 都会按 `VERSION` 与 `RC_ICONS` 重写，手改无效（而且生成内容含本机绝对路径）。
 > 这个文件已从版本库移除并加入 `.gitignore`，不要再手动编辑它。

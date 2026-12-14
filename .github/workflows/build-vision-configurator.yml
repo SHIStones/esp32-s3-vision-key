@@ -7,7 +7,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'vision-configurator/**'
+      - 'host-software/**'
       - '.github/workflows/**'
   pull_request:
     branches: [main]
@@ -25,7 +25,7 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          $pro = Join-Path '${{ github.workspace }}' 'vision-configurator\VisionConfigurator.pro'
+          $pro = Join-Path '${{ github.workspace }}' 'host-software\VisionConfigurator.pro'
           $txt = Get-Content -LiteralPath $pro -Raw
           if ($txt -match '(?m)^\s*VERSION\s*=\s*([0-9][0-9.]*)') {
               $v = $Matches[1]
@@ -47,7 +47,7 @@ jobs:
 
       - name: qmake + nmake release
         shell: cmd
-        working-directory: vision-configurator
+        working-directory: host-software
         run: |
           qmake VisionConfigurator.pro
           nmake release
@@ -58,9 +58,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $root = '${{ github.workspace }}'
           $ver  = '${{ steps.ver.outputs.version }}'
-          $bin  = Join-Path $root 'vision-configurator\build\bin'
-          $stage = Join-Path $root 'dist\VisionConfigurator'
-          $zip   = Join-Path $root "dist\VisionConfigurator-$ver-win-x64.zip"
+          $bin  = Join-Path $root 'host-software\build\bin'
+          $stage = Join-Path $root 'host-software\dist\VisionConfigurator'
+          $zip   = Join-Path $root "host-software\dist\VisionConfigurator-$ver-win-x64.zip"
 
           $wdeploy = (Get-Command windeployqt -ErrorAction SilentlyContinue).Source
           if (-not $wdeploy -and $env:QT_ROOT) { $wdeploy = Join-Path $env:QT_ROOT 'bin\windeployqt.exe' }
@@ -95,5 +95,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: VisionConfigurator-${{ steps.ver.outputs.version }}-win-x64
-          path: dist/VisionConfigurator-${{ steps.ver.outputs.version }}-win-x64.zip
+          path: host-software/dist/VisionConfigurator-${{ steps.ver.outputs.version }}-win-x64.zip
           retention-days: 14
