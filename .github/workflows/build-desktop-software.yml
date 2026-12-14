@@ -65,10 +65,14 @@ jobs:
           $wdeploy = (Get-Command windeployqt -ErrorAction SilentlyContinue).Source
           if (-not $wdeploy -and $env:QT_ROOT) { $wdeploy = Join-Path $env:QT_ROOT 'bin\windeployqt.exe' }
           & $wdeploy --release --no-translations --no-system-d3d-compiler --no-opengl-sw (Join-Path $bin 'VisionHookTool.exe')
+          # windeployqt 会把 VS Redist 目录里的 vc_redist.x64.exe（约 25 MB）也拷进来，
+          # 绿色包只需要 CRT 的 DLL，删掉以免 zip 从 12 MB 涨到 38 MB。
+          Get-ChildItem $bin -Filter 'vc_redist*.exe' -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item (Join-Path $bin '*') $stage -Recurse -Force
+          Get-ChildItem $stage -Filter 'vc_redist*.exe' -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
           $vsRoots = @('C:\Program Files\Microsoft Visual Studio', 'C:\Program Files (x86)\Microsoft Visual Studio')
           $crtDir = (Get-ChildItem $vsRoots -Recurse -Directory -Filter 'Microsoft.VC14*.CRT' -ErrorAction SilentlyContinue |

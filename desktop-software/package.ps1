@@ -22,11 +22,15 @@ if ($LASTEXITCODE -ne 0) { throw 'build.bat 编译失败' }
 $exe = Join-Path $projDir 'build\bin\VisionHookTool.exe'
 & (Join-Path $qtBin 'windeployqt.exe') --release --no-translations --no-system-d3d-compiler --no-opengl-sw $exe
 if ($LASTEXITCODE -ne 0) { throw 'windeployqt 部署失败' }
+# windeployqt 从 VS 的 Redist 目录里会顺手把 vc_redist.x64.exe（25 MB 安装器）也拷进来，
+# 我们只需要 CRT 的 DLL，安装器对绿色包没用，删掉。
+Get-ChildItem (Join-Path $projDir 'build\bin') -Filter 'vc_redist*.exe' -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
 # 3. 清空并重建 staging 目录
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item (Join-Path $projDir 'build\bin\*') $stage -Recurse -Force
+Get-ChildItem $stage -Filter 'vc_redist*.exe' -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
 # 4. 补 VC++ 可合并运行库（mergeable CRT，目标机无需另装 VC Redist）
 #    自动按 vswhere 找当前安装的 VS（2019 / 2022 均可），再挑 x64 的 MSVC CRT 子目录。
